@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+
+# IDE
+.idea/
+.vscode/
+
+# Generated data artifacts (keep dataset/ which holds the raw CSVs)
+data/processed/
+data/splits/
+!data/processed/.gitkeep
+!data/splits/.gitkeep
+
+# Notebooks output
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
