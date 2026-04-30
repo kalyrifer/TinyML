@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
+import numpy as np
 import pandas as pd
 
 # Корень репозитория = на один уровень выше модуля.
@@ -160,7 +161,7 @@ def _read_single_csv(meta: ExperimentMeta, downsample_hz: float | None) -> pd.Da
 
 def load_dataset(
     experiments: Iterable[ExperimentMeta] | None = None,
-    downsample_hz: float | None = 1.0,
+    downsample_hz: float | None = None,
 ) -> pd.DataFrame:
     """Собирает единый DataFrame со всеми экспериментами.
 
@@ -169,8 +170,9 @@ def load_dataset(
     experiments
         Итерируемый набор `ExperimentMeta`. Если None — берутся все.
     downsample_hz
-        Частота, до которой даунсэмплируется временной ряд (Гц).
-        Если None — оставляется исходная частота записи (~50 Гц).
+        Если задано — временной ряд даунсэмплится до этой частоты
+        (Гц). По умолчанию (None) возвращается исходный временной
+        ряд в полном разрешении (~50 Гц) — это «все данные» (~1.3 млн строк).
     """
     if experiments is None:
         experiments = discover_experiments()
@@ -182,9 +184,8 @@ def load_dataset(
     return df
 
 
-# Список тестовых экспериментов: для каждого типа охлаждения берём
-# репрезентативные режимы по мощности, чтобы оценить, как модель
-# обобщается на «новые» условия эксперимента.
+# Списки val/test экспериментов: для каждого типа охлаждения
+# берём репрезентативные режимы. Итого: 28 train + 5 val + 6 test = 39.
 DEFAULT_TEST_EXPERIMENTS: tuple[str, ...] = (
     # flat: разные режимы вентилятора и мощности
     "flat_30W_No_Fan",
@@ -195,6 +196,18 @@ DEFAULT_TEST_EXPERIMENTS: tuple[str, ...] = (
     "mc_100W_MC_F100",
     # immersion: одна из двух полных записей
     "immersion_100W_Max_T_Test_1",
+)
+
+DEFAULT_VAL_EXPERIMENTS: tuple[str, ...] = (
+    # flat: режимы «промежуточные» по мощности
+    "flat_20W_Fan_50",
+    "flat_70W_Fan_100",
+    # microchannels
+    "mc_30W_MC_F100",
+    "mc_80W_MC_F100",
+    # immersion в val не включаем: всего две записи (50W, 100W),
+    # 100W уже в test, 50W оставляем в train, чтобы модель видела хотя бы
+    # один immersion-эксперимент при обучении.
 )
 
 
@@ -216,13 +229,90 @@ def split_by_experiment(
     return train_df, test_df
 
 
+def split_by_experiment_3way(
+    df: pd.DataFrame,
+    test_experiments: Iterable[str] = DEFAULT_TEST_EXPERIMENTS,
+    val_experiments: Iterable[str] = DEFAULT_VAL_EXPERIMENTS,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Трёхчастное деление по экспериментам: train / val / test.
+
+    Целые эксперименты попадают в ровно одну из выборок.
+    val_experiments и test_experiments не должны пересекаться.
+    """
+    test_set = set(test_experiments)
+    val_set = set(val_experiments)
+    if test_set & val_set:
+        raise ValueError(
+            "val_experiments и test_experiments пересекаются: "
+            f"{sorted(test_set & val_set)}"
+        )
+
+    is_test = df["experiment"].isin(test_set)
+    is_val = df["experiment"].isin(val_set)
+    train_df = df.loc[~is_test & ~is_val].reset_index(drop=True)
+    val_df = df.loc[is_val].reset_index(drop=True)
+    test_df = df.loc[is_test].reset_index(drop=True)
+
+    for name, expected, actual_df in (
+        ("val", val_set, val_df),
+        ("test", test_set, test_df),
+    ):
+        missing = expected - set(actual_df["experiment"].unique())
+        if missing:
+            raise ValueError(
+                f"{name}-эксперименты отсутствуют в датасете: {sorted(missing)}"
+            )
+    return train_df, val_df, test_df
+
+
 FEATURE_COLUMNS_NUMERIC = ("time_s", "power_W", "fan_pct")
 COOLING_TYPES = ("flat", "microchannels", "immersion")
 
 
+def add_initial_temperature(
+    *frames: pd.DataFrame,
+    reference: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, ...]:
+    """Добавляет в каждый DataFrame столбец `t0_C` — начальную
+    температуру эксперимента (среднее за первые ~0.5 с записи).
+
+    Чтобы при обучении/валидации/тестировании использовались одинаковые
+    значения для имяки эксперимента, «reference» можно передать явно
+    (например, «reference=полный df»).
+    Если reference=None — объединяем все переданные frames.
+
+    Примечание: t0_C берётся из первых кадров самого этого эксперимента,
+    в том числе для валидационного и тестового. Это физически осмысленный
+    «начальный вход»: реальный замер температуры при старте записи (это не утечка
+    будущего: это информация, которая известна в момент включения камеры).
+    """
+    if reference is None:
+        reference = pd.concat(frames, ignore_index=True)
+    # Среднее по первым 0.5 с эксперимента — устойчивее к шуму, чем одиночный кадр.
+    early = reference[reference["time_s"] <= 0.5]
+    fallback = reference.sort_values("time_s").groupby("experiment")["temperature_C"].first()
+    t0 = early.groupby("experiment")["temperature_C"].mean() if len(early) else fallback
+    # Если у эксперимента нет ранних кадров — берём самый первый.
+    t0 = t0.combine_first(fallback).astype(float).rename("t0_C")
+
+    out: list[pd.DataFrame] = []
+    for f in frames:
+        merged = f.merge(t0, left_on="experiment", right_index=True, how="left")
+        out.append(merged)
+    return tuple(out)
+
+
 def build_feature_matrix(df: pd.DataFrame) -> pd.DataFrame:
-    """Превращает DataFrame в матрицу признаков (числовые + one-hot для cooling_type)."""
+    """Превращает DataFrame в матрицу признаков:
+      * базовые числовые: time_s, power_W, fan_pct,
+      * (опционально) t0_C — если колонка присутствует,
+      * log_time = log1p(time_s) — помогает линейным моделям ловить насыщение,
+      * one-hot для cooling_type.
+    """
     features = df[list(FEATURE_COLUMNS_NUMERIC)].copy()
+    if "t0_C" in df.columns:
+        features["t0_C"] = df["t0_C"].astype(float).values
+    features["log_time"] = np.log1p(df["time_s"].astype(float).values)
     for ct in COOLING_TYPES:
         features[f"cooling_{ct}"] = (df["cooling_type"] == ct).astype(float)
     return features
