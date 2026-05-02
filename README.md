@@ -2,8 +2,11 @@
 
 Прогнозирование максимальной температуры базовой пластины SiC MOSFET по данным
 инфракрасной камеры в зависимости от мощности нагрева, мощности вентилятора и
-типа охлаждения. Раздел курсовой — **4.1 классические модели** (Linear
-Regression, XGBoost).
+типа охлаждения. В репозитории разделы:
+
+* **4.1 классические модели** — Linear Regression, XGBoost.
+* **4.2 современные компактные модели** — GRU, 1D CNN (TCN-style),
+  мини-Transformer encoder.
 
 ## Структура репозитория
 
@@ -15,14 +18,21 @@ TinyML_3/
 │   ├── Immersion_cooler_50W_water_flat/                   # иммерсионное охлаждение, 50 W
 │   └── Immersion_cooler_100W_water_flat/                  # иммерсионное охлаждение, 100 W
 ├── models/
-│   ├── data_loader.py                                 # загрузка, сплит, признаки
+│   ├── data_loader.py                                 # загрузка, сплит, признаки v2
+│   ├── seq_data.py                                    # последовательности по экспериментам (для 4.2)
 │   └── plotting.py                                    # графики и метрики
 ├── notebooks/
 │   ├── 4_1_linear_regression.ipynb                    # 4.1 Линейная регрессия
-│   └── 4_1_xgboost.ipynb                              # 4.1 XGBoost
+│   ├── 4_1_xgboost.ipynb                              # 4.1 XGBoost
+│   ├── 4_2_gru.ipynb                                  # 4.2 GRU
+│   ├── 4_2_cnn.ipynb                                  # 4.2 1D CNN (TCN-style)
+│   └── 4_2_transformer.ipynb                          # 4.2 мини-Transformer encoder
 ├── outputs/
 │   ├── linear_regression/{val,test}/                  # графики по каждому эксперименту
-│   └── xgboost/{val,test}/
+│   ├── xgboost/{val,test}/
+│   ├── gru/{val,test}/
+│   ├── cnn/{val,test}/
+│   └── transformer/{val,test}/
 └── requirements.txt
 ```
 
@@ -143,25 +153,58 @@ train почти дословно (`train R² ≈ 1.0` при `test R² ≈ 0.27
 заметно раньше.  Кривая обучения сохраняется в
 `outputs/xgboost/learning_curve.png`.
 
+## Модели (раздел 4.2 — современные компактные)
+
+В этом разделе тот же сплит и те же `v2`-признаки, но вместо построчных
+моделей мы тренируем **последовательностные** сети: каждый эксперимент —
+это одна последовательность, прорежённая до 1 Гц после первичного
+даунсэмпла CSV до 2 Гц.  Целевая величина — `ΔT = T − T0` для каждого
+таймстепа, лосс — masked MSE по реальным таймстепам.  Признаки и `ΔT`
+стандартизуются по train.
+
+Подготовка последовательностей вынесена в `models/seq_data.py`
+(`build_sequences`, `FeatureScaler`).  Все три ноутбука собирают данные
+одинаково — отличаются только архитектурой и гиперпараметрами.
+
+| ноутбук                        | архитектура                                                              | параметров |
+|--------------------------------|--------------------------------------------------------------------------|-----------:|
+| `4_2_gru.ipynb`                | `LayerNorm + GRU(hidden=32, 1 layer) + Linear(32→1)`                     |  ~5.5 тыс. |
+| `4_2_cnn.ipynb`                | 4 блока causal `Conv1D` с дилатациями 1·2·4·8, 32 канала, residual+BN+ReLU+Dropout |  ~26 тыс. |
+| `4_2_transformer.ipynb`        | `Linear(F→32) + sinusoidal PE + 2× TransformerEncoderLayer (d=32, h=4, ff=64) + Linear(32→1)` |  ~18 тыс. |
+
+Обучение во всех трёх — Adam + cosine LR + early stopping по val MSE.
+Для Transformer используется padding-mask (`src_key_padding_mask`), чтобы
+attention не «видел» паддинг.
+
 ## Запуск
 
 ```bash
 pip install -r requirements.txt
+
+# 4.1 классические модели
 jupyter nbconvert --to notebook --execute notebooks/4_1_linear_regression.ipynb \
     --output 4_1_linear_regression.ipynb
 jupyter nbconvert --to notebook --execute notebooks/4_1_xgboost.ipynb \
     --output 4_1_xgboost.ipynb
+
+# 4.2 современные компактные модели (требуется torch CPU)
+jupyter nbconvert --to notebook --execute notebooks/4_2_gru.ipynb \
+    --output 4_2_gru.ipynb
+jupyter nbconvert --to notebook --execute notebooks/4_2_cnn.ipynb \
+    --output 4_2_cnn.ipynb
+jupyter nbconvert --to notebook --execute notebooks/4_2_transformer.ipynb \
+    --output 4_2_transformer.ipynb
 ```
 
 После запуска появятся PNG-графики:
 
-* `outputs/linear_regression/val/<experiment>.png` — для каждого VAL
-  эксперимента, реальная и предсказанная кривые,
-* `outputs/linear_regression/test/<experiment>.png` — то же для TEST,
-* `outputs/linear_regression/parity_{val,test}.png` — сводный
-  «predicted vs actual».
-* То же для `outputs/xgboost/`, плюс `feature_importance.png` и
-  `learning_curve.png`.
+* `outputs/<model>/val/<experiment>.png` — для каждого VAL эксперимента,
+  реальная и предсказанная кривая температуры;
+* `outputs/<model>/test/<experiment>.png` — то же для TEST;
+* `outputs/<model>/parity_{val,test}.png` — сводный scatter
+  «predicted vs actual»;
+* для XGBoost дополнительно `feature_importance.png`, `learning_curve.png`;
+* для GRU/CNN/Transformer дополнительно `learning_curve.png`.
 
 ## Что показали запуски
 
@@ -201,6 +244,40 @@ XGBoost ловит train почти идеально и побеждает на 
 обобщает заметно лучше**. Это типичный результат для физических процессов
 с малым количеством экспериментов: «правильно подобранные признаки» работают
 лучше «гибкой модели», у которой слишком мало точек поддержки.
+
+### Современные компактные модели (раздел 4.2)
+
+| модель           | val RMSE | val R² | test RMSE | test R² | test RMSE без `immersion_100W` |
+|------------------|---------:|-------:|----------:|--------:|------------------------------:|
+| GRU              | **2.18 °C** | **0.985** | 17.09 °C | −0.16   | ≈ 4.05 °C |
+| CNN (TCN-style)  | 2.35 °C  | 0.982  | 27.39 °C | −1.98   | ≈ 4.08 °C |
+| Transformer      | 6.16 °C  | 0.878  | 20.93 °C | −0.74   | ≈ 8.52 °C |
+
+Здесь общий test RMSE/R² искажается одним сильно out-of-distribution
+экспериментом — `immersion_100W_Max_T_Test_1`: в train у нас всего одна
+immersion-запись (50 W), а в test — другая мощность (100 W).  Сети
+экстраполируют на этот режим заметно хуже, чем сильно регуляризованная
+линейная регрессия с `α=10000`, у которой выход линейно зависит от мощности
+по построению.  В колонке «test RMSE без `immersion_100W`» взято среднее
+RMSE по остальным 5 test-экспериментам — там GRU и CNN дают аккуратные
+~4 °C-предсказания.
+
+Что **по экспериментам** видно из per-experiment таблиц в ноутбуках:
+
+* GRU и CNN отлично ловят forward path в режимах `flat` и
+  `microchannels`: для in-distribution тестов (`mc_60W`, `flat_30W_No_Fan`,
+  `flat_80W_Fan_100`, `mc_100W`) RMSE 1–4 °C.
+* Transformer на маленьком датасете (29 train последовательностей) учится
+  заметно хуже recurrent/convolutional моделей: у self-attention нет
+  встроенной временной упорядоченности, а 19 тыс. реальных таймстепов —
+  слишком мало, чтобы её выучить.  Это **известный эффект**: на малых
+  «физических» датасетах с явным временным порядком GRU/TCN традиционно
+  data-efficient, чем Transformer.
+* На сложных out-of-distribution случаях (`immersion_100W` — 100 W при
+  единственной 50W-immersion записи в train) все три сети сильно
+  недопредсказывают `ΔT`.  Лучше всего справляется линейная Ridge-модель
+  именно потому, что у неё есть явный признак `power × cooling_immersion`,
+  по которому можно линейно экстраполировать.
 
 ## Что было изменено для улучшения метрик
 
