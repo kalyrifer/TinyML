@@ -316,3 +316,91 @@ def build_feature_matrix(df: pd.DataFrame) -> pd.DataFrame:
     for ct in COOLING_TYPES:
         features[f"cooling_{ct}"] = (df["cooling_type"] == ct).astype(float)
     return features
+
+
+# Шкалы характерных времён переходного процесса для phi_τ-признаков.
+# Подобраны так, чтобы покрыть все режимы: от быстрого (immersion, секунды)
+# до медленного выхода на полку у плоского радиатора без вентилятора (минуты).
+EXP_TIME_CONSTANTS_S: tuple[float, ...] = (5.0, 30.0, 100.0, 500.0, 2000.0)
+
+
+def build_feature_matrix_v2(df: pd.DataFrame) -> pd.DataFrame:
+    """Расширенная физически осмысленная матрица признаков.
+
+    Идея — мы знаем, что температура базовой пластины описывается уравнением
+    теплового баланса первого порядка:
+
+        T(t) ≈ T0 + ΔT_inf · (1 − exp(−t/τ))
+
+    где ``ΔT_inf`` (стационарная прибавка) зависит от мощности нагрева и
+    сопротивления охлаждения, а ``τ`` — от тепловой ёмкости узла и режима
+    охлаждения.  Линейная комбинация **нескольких** ``phi_τ(t) = 1 − exp(−t/τ)``
+    с разными ``τ`` приближает любую сумму первого порядка, поэтому даже
+    обычная линейная регрессия с такими признаками способна моделировать
+    переходный процесс почти точно.
+
+    Признаки (имена колонок латиницей, чтобы их можно было использовать как
+    имена для XGBoost):
+      * ``power_W``, ``fan_pct``, ``t0_C`` — те же, что у бэйзлайна,
+      * ``log_time`` = log1p(time_s),
+      * ``phi_5 / phi_30 / phi_100 / phi_500 / phi_2000`` — насыщающиеся
+        переходные характеристики с разными постоянными времени,
+      * ``cooling_flat / microchannels / immersion`` — one-hot,
+      * ``power_x_cooling_<type>`` — при каждом типе охлаждения зависимость
+        T_inf от мощности своя,
+      * ``power_x_phi_100 / power_x_phi_500 / power_x_phi_2000`` — мощность,
+        умноженная на phi_τ: «насыщающаяся прибавка от мощности»,
+      * ``cooling_<type>_x_phi_100`` — насыщение в каждом режиме охлаждения
+        идёт со своей характерной скоростью,
+      * ``power_per_cooling_capacity`` = ``power_W / (1 + 0.5·fan_pct/100)``
+        для воздушных режимов и ``power_W`` для иммерсии — простая модель
+        теплового сопротивления.
+    """
+    t = df["time_s"].astype(float).values
+    p = df["power_W"].astype(float).values
+    fp = df["fan_pct"].astype(float).values
+    cool = df["cooling_type"].values
+
+    features = pd.DataFrame(index=df.index)
+    features["power_W"] = p
+    features["fan_pct"] = fp
+    features["t0_C"] = (
+        df["t0_C"].astype(float).values if "t0_C" in df.columns else 0.0
+    )
+    features["log_time"] = np.log1p(t)
+
+    # phi_τ-признаки.
+    for tau in EXP_TIME_CONSTANTS_S:
+        features[f"phi_{int(tau)}"] = 1.0 - np.exp(-t / tau)
+
+    # one-hot.
+    for ct in COOLING_TYPES:
+        features[f"cooling_{ct}"] = (cool == ct).astype(float)
+
+    # power × cooling_type — стационарная прибавка зависит от типа охлаждения.
+    for ct in COOLING_TYPES:
+        features[f"power_x_cooling_{ct}"] = p * (cool == ct).astype(float)
+
+    # power × phi_τ — «мощность входит в установившуюся температуру через
+    # переходный процесс»; обычная линейная модель не сможет такое поймать без
+    # этого произведения.
+    for tau in (100.0, 500.0, 2000.0):
+        features[f"power_x_phi_{int(tau)}"] = p * (1.0 - np.exp(-t / tau))
+
+    # cooling × phi_τ — у каждого режима охлаждения своя характерная скорость
+    # выхода на полку.
+    for ct in COOLING_TYPES:
+        mask = (cool == ct).astype(float)
+        features[f"cooling_{ct}_x_phi_100"] = mask * (1.0 - np.exp(-t / 100.0))
+
+    # Тепловое сопротивление: для воздушных режимов вентилятор помогает
+    # отводить тепло (грубо: q ∝ 1 + α · fan).  Для иммерсии вентилятора нет
+    # — возвращаем просто power_W.
+    is_air = ((cool == "flat") | (cool == "microchannels")).astype(float)
+    is_imm = (cool == "immersion").astype(float)
+    cooling_capacity_air = 1.0 + 0.5 * (fp / 100.0)
+    features["power_per_cooling_capacity"] = (
+        is_air * (p / cooling_capacity_air) + is_imm * p
+    )
+
+    return features
