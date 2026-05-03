@@ -9,6 +9,12 @@ import numpy as np
 import pandas as pd
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
+# Если у эксперимента истинный размах температуры меньше этого порога (°C),
+# его R² по определению неустойчив (R² = 1 − MSE / Var(T)) и легко уходит в
+# огромные отрицательные числа от любой ошибки порядка нескольких градусов.
+# Для таких экспериментов главные метрики — RMSE и MAE в °C.
+LOW_VARIANCE_DELTA_T_C: float = 10.0
+
 
 def regression_metrics(y_true, y_pred) -> dict[str, float]:
     """Считает базовый набор метрик: RMSE, MAE, R²."""
@@ -18,6 +24,31 @@ def regression_metrics(y_true, y_pred) -> dict[str, float]:
         "rmse": float(np.sqrt(mean_squared_error(y_true, y_pred))),
         "mae": float(mean_absolute_error(y_true, y_pred)),
         "r2": float(r2_score(y_true, y_pred)),
+    }
+
+
+def regression_metrics_extended(y_true, y_pred) -> dict[str, float]:
+    """Расширенные метрики: RMSE, MAE, R², NRMSE, ΔT_actual.
+
+    ``NRMSE = RMSE / ΔT_actual`` — RMSE, нормированная на истинный размах
+    температуры (`max(T) − min(T)`).  Хорошо различает «3 °C на 86 °C прогреве»
+    (~3.5 %) и «3 °C на 8 °C прогреве» (~37 %).
+
+    Если ΔT_actual меньше ``LOW_VARIANCE_DELTA_T_C``, выставляется флаг
+    ``low_variance=True`` — в таких экспериментах R² ненадёжен и его не стоит
+    показывать как основную метрику.
+    """
+    y_true = np.asarray(y_true, dtype=float)
+    y_pred = np.asarray(y_pred, dtype=float)
+    delta = float(np.nanmax(y_true) - np.nanmin(y_true))
+    rmse = float(np.sqrt(mean_squared_error(y_true, y_pred)))
+    return {
+        "rmse": rmse,
+        "mae": float(mean_absolute_error(y_true, y_pred)),
+        "r2": float(r2_score(y_true, y_pred)),
+        "nrmse": float(rmse / delta) if delta > 1e-6 else float("nan"),
+        "delta_t": delta,
+        "low_variance": bool(delta < LOW_VARIANCE_DELTA_T_C),
     }
 
 
@@ -53,11 +84,21 @@ def plot_per_experiment(
             label=f"Предсказание ({model_label})",
         )
 
-        m = regression_metrics(group["temperature_C"], group["pred_C"])
-        title = (
-            f"{exp_name} — {model_label}\n"
-            f"RMSE={m['rmse']:.2f} °C, MAE={m['mae']:.2f} °C, R²={m['r2']:.3f}"
-        )
+        m = regression_metrics_extended(group["temperature_C"], group["pred_C"])
+        # Для экспериментов с малой вариативностью (ΔT < LOW_VARIANCE_DELTA_T_C)
+        # R² по определению неустойчив и может уходить в большие отрицательные
+        # значения от шума 1–2 °C — поэтому показываем только RMSE/MAE/NRMSE.
+        if m["low_variance"]:
+            stats = (
+                f"RMSE={m['rmse']:.2f} °C, MAE={m['mae']:.2f} °C, "
+                f"NRMSE={m['nrmse']:.2f} (ΔT={m['delta_t']:.1f} °C, R² не показан)"
+            )
+        else:
+            stats = (
+                f"RMSE={m['rmse']:.2f} °C, MAE={m['mae']:.2f} °C, "
+                f"NRMSE={m['nrmse']:.3f}, R²={m['r2']:.3f}"
+            )
+        title = f"{exp_name} — {model_label}\n{stats}"
         ax.set_title(title)
         ax.set_xlabel("Время, t (с)")
         ax.set_ylabel("Температура, T (°C)")

@@ -108,8 +108,27 @@ def _parse_immersion(csv_path: Path) -> ExperimentMeta:
     )
 
 
-def discover_experiments() -> list[ExperimentMeta]:
-    """Возвращает метаданные всех экспериментов в `dataset/`."""
+# Эксперименты, физически не соответствующие своему лейблу: после анализа сырых
+# CSV видно, что в этих записях чип отключали в начале, и весь сигнал — это
+# естественное остывание с рабочей температуры до комнатной. Например,
+# `flat_35W_No_Fan` длится всего 70 с и за минуту T падает со 119 °C до 25 °C
+# (это не «35 W No Fan»); `mc_123W_MC_F100` за 600 с проходит с 119 °C до 31 °C
+# (это не «123 W MC F100»). Включение их в обучение портит phi_τ-фичи и тянет
+# модель «предсказывать остывание до комнаты при включённой мощности», поэтому
+# они исключаются по умолчанию.
+BROKEN_EXPERIMENTS: tuple[str, ...] = (
+    "flat_35W_No_Fan",
+    "mc_123W_MC_F100",
+)
+
+
+def discover_experiments(
+    include_broken: bool = False,
+) -> list[ExperimentMeta]:
+    """Возвращает метаданные всех экспериментов в `dataset/`.
+
+    По умолчанию исключаются известные «битые» записи (см. ``BROKEN_EXPERIMENTS``).
+    """
     experiments: list[ExperimentMeta] = []
 
     if FLAT_DIR.is_dir():
@@ -124,6 +143,10 @@ def discover_experiments() -> list[ExperimentMeta]:
         if imm_dir.is_dir():
             for path in sorted(imm_dir.glob("*W_Max_T_Test_*.csv")):
                 experiments.append(_parse_immersion(path))
+
+    if not include_broken:
+        broken = set(BROKEN_EXPERIMENTS)
+        experiments = [e for e in experiments if e.experiment not in broken]
 
     return experiments
 
@@ -162,6 +185,7 @@ def _read_single_csv(meta: ExperimentMeta, downsample_hz: float | None) -> pd.Da
 def load_dataset(
     experiments: Iterable[ExperimentMeta] | None = None,
     downsample_hz: float | None = None,
+    include_broken: bool = False,
 ) -> pd.DataFrame:
     """Собирает единый DataFrame со всеми экспериментами.
 
@@ -173,9 +197,12 @@ def load_dataset(
         Если задано — временной ряд даунсэмплится до этой частоты
         (Гц). По умолчанию (None) возвращается исходный временной
         ряд в полном разрешении (~50 Гц) — это «все данные» (~1.3 млн строк).
+    include_broken
+        Включать ли «битые» записи (см. ``BROKEN_EXPERIMENTS``).  По умолчанию
+        они исключаются и из обучающей, и из любой другой выборки.
     """
     if experiments is None:
-        experiments = discover_experiments()
+        experiments = discover_experiments(include_broken=include_broken)
 
     frames = [_read_single_csv(m, downsample_hz=downsample_hz) for m in experiments]
     if not frames:
@@ -402,5 +429,206 @@ def build_feature_matrix_v2(df: pd.DataFrame) -> pd.DataFrame:
     features["power_per_cooling_capacity"] = (
         is_air * (p / cooling_capacity_air) + is_imm * p
     )
+
+    return features
+
+
+# ---------------------------------------------------------------------------
+# v3: оценка стационарной температуры T_inf и симметричные phi_τ-признаки.
+#
+# Зачем: phi_τ(t) = 1 − exp(−t/τ) — монотонно растущая функция, поэтому в v2
+# линейная модель ловит только «нагревы вверх». Если эксперимент стартует
+# горячим (например, flat_30W_Fan_50: t0=106 °C → t_end=73 °C), целевая ΔT
+# отрицательна, и модели приходится учить «знак» через произведения
+# `power × phi_τ` и `cooling × phi_τ`. На 27 train-экспериментах это
+# нестабильно — отсюда плавающие предсказания на val/test.
+#
+# Идея v3: оценить стационарную температуру T_inf(power, fan, cooling) из
+# train-данных (последние 60 с каждой записи) и добавить
+#     direction_x_phi_τ = (T_inf_est − t0) · (1 − exp(−t/τ))
+# В этом базисе один и тот же знак коэффициента работает и для нагрева, и
+# для остывания: куда идти задаёт знак (T_inf_est − t0), а phi_τ только
+# определяет скорость.
+# ---------------------------------------------------------------------------
+
+
+def estimate_t_inf_per_experiment(
+    train_df: pd.DataFrame,
+    tail_seconds: float = 60.0,
+) -> pd.DataFrame:
+    """Возвращает DataFrame ``[experiment, power_W, fan_pct, cooling_type, t_inf]``,
+    где ``t_inf`` — медиана температуры за последние ``tail_seconds`` секунд
+    каждой записи. Это грубая, но устойчивая оценка стационарной температуры.
+
+    Используется только train-набор (без утечки val/test).
+    """
+    rows: list[dict] = []
+    for exp_name, group in train_df.groupby("experiment", sort=False):
+        g = group.sort_values("time_s")
+        t_max = float(g["time_s"].max())
+        tail = g[g["time_s"] >= max(0.0, t_max - tail_seconds)]
+        if len(tail) == 0:
+            tail = g
+        t_inf_obs = float(tail["temperature_C"].median())
+        rows.append({
+            "experiment": exp_name,
+            "power_W": float(g["power_W"].iloc[0]),
+            "fan_pct": float(g["fan_pct"].iloc[0]),
+            "cooling_type": str(g["cooling_type"].iloc[0]),
+            "t_inf_obs": t_inf_obs,
+        })
+    return pd.DataFrame(rows)
+
+
+@dataclass
+class TInfLookup:
+    """Регрессор T_inf(power, fan, cooling).
+
+    Архитектура: для каждого cooling_type обучается *своя* линейная модель
+    (Ridge со слабой регуляризацией) на признаках ``[power_W, fan_pct,
+    power_W·fan_pct]``. Это сохраняет локальную физику внутри режима и не даёт
+    данным из одного режима «утаскивать» предсказание в другом.
+
+    Если в каком-то cooling_type меньше 2 train-точек, для него используется
+    единственная пропорция ``T_inf − T_amb = α · power_W`` (α оценивается по
+    одной точке, считая ``T_amb = 25 °C``).  Это не идеально для иммерсии
+    (одна train-точка), но даёт хотя бы линейную «направленность» и не ломает
+    предсказание в нашем диапазоне.
+
+    Предсказание дополнительно зажимается в `[t_min_clip, t_max_clip]` —
+    по умолчанию это диапазон наблюдений T_inf в train с запасом 5 °C.
+    Это страхует линейную модель от диких экстраполяций (например, для
+    иммерсии при 100 Вт с одной train-точкой при 50 Вт).
+    """
+
+    per_cooling: dict
+    fallback_t_amb: float = 25.0
+    t_min_clip: float = 20.0
+    t_max_clip: float = 130.0
+
+    def predict(
+        self,
+        power_W: np.ndarray,
+        fan_pct: np.ndarray,
+        cooling_type: np.ndarray,
+    ) -> np.ndarray:
+        p = np.asarray(power_W, dtype=float)
+        fp = np.asarray(fan_pct, dtype=float)
+        ct = np.asarray(cooling_type, dtype=object)
+
+        out = np.full_like(p, fill_value=np.nan, dtype=float)
+        for cool, model in self.per_cooling.items():
+            mask = ct == cool
+            if not mask.any():
+                continue
+            X = np.column_stack([p[mask], fp[mask], p[mask] * fp[mask]])
+            if model["kind"] == "ridge":
+                out[mask] = model["pipeline"].predict(X)
+            else:  # one-point fallback: T_inf = T_amb + α · power
+                out[mask] = self.fallback_t_amb + model["alpha"] * p[mask]
+
+        # Если встретился невидимый cooling_type — тёплая комнатная T как fallback,
+        # чтобы не получить NaN дальше по пайплайну.
+        if np.isnan(out).any():
+            mean_train = float(np.nanmean(out)) if not np.isnan(out).all() else self.fallback_t_amb
+            out[np.isnan(out)] = mean_train
+
+        # Зажим в физически разумный диапазон (наблюдения train ± запас 5 °C).
+        return np.clip(out, self.t_min_clip, self.t_max_clip)
+
+
+def fit_t_inf_lookup(
+    train_df: pd.DataFrame,
+    tail_seconds: float = 60.0,
+    alpha: float = 0.1,
+    clip_margin_C: float = 5.0,
+) -> TInfLookup:
+    """Обучает простой регрессор стационарной температуры на train-данных.
+
+    Используется только в отношении ``train_df``; никакой утечки во val/test.
+    """
+    from sklearn.linear_model import Ridge
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import StandardScaler
+
+    obs = estimate_t_inf_per_experiment(train_df, tail_seconds=tail_seconds)
+
+    per_cooling: dict[str, dict] = {}
+    for cool, sub in obs.groupby("cooling_type"):
+        if len(sub) >= 2:
+            X = np.column_stack([
+                sub["power_W"].values,
+                sub["fan_pct"].values,
+                sub["power_W"].values * sub["fan_pct"].values,
+            ])
+            y = sub["t_inf_obs"].values.astype(float)
+            pipe = Pipeline([
+                ("scaler", StandardScaler()),
+                ("ridge", Ridge(alpha=alpha)),
+            ])
+            pipe.fit(X, y)
+            per_cooling[cool] = {"kind": "ridge", "pipeline": pipe}
+        else:
+            # одна точка → пропорция T_inf − T_amb = α · power
+            row = sub.iloc[0]
+            t_amb = 25.0
+            p_val = float(row["power_W"])
+            t_inf_val = float(row["t_inf_obs"])
+            alpha_p = (t_inf_val - t_amb) / p_val if p_val > 1e-6 else 0.0
+            per_cooling[cool] = {"kind": "single", "alpha": alpha_p}
+
+    t_min = float(obs["t_inf_obs"].min()) - clip_margin_C
+    t_max = float(obs["t_inf_obs"].max()) + clip_margin_C
+    return TInfLookup(
+        per_cooling=per_cooling,
+        t_min_clip=t_min,
+        t_max_clip=t_max,
+    )
+
+
+# Шкалы характерных времён для симметричных direction-фич v3.  Шкалы покрывают
+# тот же диапазон, что и в v2, чтобы новый базис мог приближать те же
+# переходные процессы.
+DIRECTION_TIME_CONSTANTS_S: tuple[float, ...] = (30.0, 100.0, 500.0, 2000.0)
+
+
+def build_feature_matrix_v3(
+    df: pd.DataFrame,
+    t_inf_lookup: TInfLookup,
+) -> pd.DataFrame:
+    """Признаки v3 = v2 + симметричные direction-фичи.
+
+    К матрице ``v2`` добавляются:
+      * ``t_inf_est``                      — оценка стационарной температуры,
+      * ``t_inf_minus_t0``                 — направление и масштаб перехода,
+      * ``direction_x_phi_<τ>`` для τ из ``DIRECTION_TIME_CONSTANTS_S``
+        (= ``(T_inf_est − t0) · (1 − exp(−t/τ))``).
+
+    Эти фичи симметричны относительно знака перехода: коэффициент линейной
+    модели рядом с ``direction_x_phi`` будет одинаковым и для нагрева, и
+    для остывания.
+    """
+    if "t0_C" not in df.columns:
+        raise ValueError(
+            "build_feature_matrix_v3 ожидает колонку 't0_C' "
+            "(вызовите add_initial_temperature заранее)"
+        )
+
+    features = build_feature_matrix_v2(df).copy()
+
+    t = df["time_s"].astype(float).values
+    p = df["power_W"].astype(float).values
+    fp = df["fan_pct"].astype(float).values
+    cool = df["cooling_type"].values
+    t0 = df["t0_C"].astype(float).values
+
+    t_inf_est = t_inf_lookup.predict(p, fp, cool)
+    direction = t_inf_est - t0
+
+    features["t_inf_est"] = t_inf_est
+    features["t_inf_minus_t0"] = direction
+
+    for tau in DIRECTION_TIME_CONSTANTS_S:
+        features[f"direction_x_phi_{int(tau)}"] = direction * (1.0 - np.exp(-t / tau))
 
     return features
