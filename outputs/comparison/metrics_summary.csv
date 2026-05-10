@@ -1,0 +1,13 @@
+model,split,rmse,mae,r2
+Linear Regression,train,1.4034,0.9625,0.9971
+Linear Regression,val,1.7557,1.3601,0.9901
+Linear Regression,test,7.8906,4.5334,0.7549
+XGBoost,train,0.6368,0.4136,0.9994
+XGBoost,val,3.1573,2.3049,0.9679
+XGBoost,test,15.2848,9.6389,0.0803
+GRU,val,1.4906,1.2071,0.9928
+GRU,test,15.448,9.8846,0.062
+CNN/TCN,val,1.8337,1.3381,0.9892
+CNN/TCN,test,5.243,3.9908,0.892
+Transformer,val,2.5245,2.0154,0.9795
+Transformer,test,7.5636,5.3249,0.7751

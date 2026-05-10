@@ -19,7 +19,7 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from .data_loader import build_feature_matrix_v2
+from .data_loader import build_feature_matrix_v2, build_feature_matrix_v3
 
 
 @dataclass
@@ -50,6 +50,7 @@ def build_sequences(
     df: pd.DataFrame,
     target_hz: float = 1.0,
     feature_columns: list[str] | None = None,
+    t_inf_lookup=None,
 ) -> SequenceBatch:
     """Превращает «длинный» DataFrame в батч последовательностей.
 
@@ -63,7 +64,14 @@ def build_sequences(
         для GRU / CNN / Transformer и не упирается в память.
     feature_columns
         Если задано, отбираем именно эти столбцы (порядок сохраняется).
-        Иначе берутся все столбцы из ``build_feature_matrix_v2``.
+        Иначе берутся все столбцы из ``build_feature_matrix_v2`` (v2)
+        или ``build_feature_matrix_v3`` (v3, если задан ``t_inf_lookup``).
+    t_inf_lookup
+        Если передан ``TInfLookup`` (см. ``data_loader.fit_t_inf_lookup``),
+        используется ``build_feature_matrix_v3`` вместо v2.  Это добавляет
+        симметричные direction-фичи `(T_inf_est − t0) · phi_τ`, которые
+        одинаково хорошо описывают и нагрев, и остывание.  ``T_inf_est``
+        оценивается отдельным регрессором только по train-данным.
     """
     if "experiment" not in df.columns:
         raise ValueError("ожидается колонка 'experiment' в df")
@@ -86,7 +94,10 @@ def build_sequences(
         if len(ds) < 2:
             continue
 
-        feats = build_feature_matrix_v2(ds)
+        if t_inf_lookup is not None:
+            feats = build_feature_matrix_v3(ds, t_inf_lookup)
+        else:
+            feats = build_feature_matrix_v2(ds)
         if feature_columns is not None:
             feats = feats[feature_columns]
         if feature_names_ref is None:
