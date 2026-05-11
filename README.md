@@ -7,6 +7,8 @@
 * **4.1 классические модели** — Linear Regression, XGBoost.
 * **4.2 современные компактные модели** — GRU, 1D CNN (TCN-style),
   мини-Transformer encoder.
+* **5.x методы сжатия** — квантование, pruning, knowledge distillation,
+  weight sharing для лучшей модели из 4.2.
 
 ## Структура репозитория
 
@@ -21,20 +23,38 @@ TinyML_3/
 │   ├── data_loader.py                                 # загрузка, сплит, признаки v2/v3
 │   ├── seq_data.py                                    # последовательности по экспериментам (для 4.2)
 │   └── plotting.py                                    # графики и метрики
+├── compression/                                       # методы сжатия моделей (раздел 5)
+│   ├── utils.py                                       # CompactTCN, подготовка данных, оценка инференса
+│   ├── quantization.py                                # dynamic / simulated static INT8
+│   ├── pruning.py                                     # magnitude pruning + fine-tune
+│   ├── distillation.py                                # knowledge distillation (teacher → student)
+│   └── weight_sharing.py                              # k-means кластеризация весов
 ├── notebooks/
 │   ├── 4_1_linear_regression.ipynb                    # 4.1 Линейная регрессия
 │   ├── 4_1_xgboost.ipynb                              # 4.1 XGBoost
 │   ├── 4_2_gru.ipynb                                  # 4.2 GRU
 │   ├── 4_2_cnn.ipynb                                  # 4.2 1D CNN (TCN-style)
 │   ├── 4_2_transformer.ipynb                          # 4.2 мини-Transformer encoder
-│   └── compare_models.ipynb                           # сравнение всех 5 моделей в одном ноутбуке
+│   ├── compare_models.ipynb                           # сравнение всех 5 моделей в одном ноутбуке
+│   ├── 5_1_quantization.ipynb                         # 5.1 PTQ INT8 (dynamic + simulated static)
+│   ├── 5_2_pruning.ipynb                              # 5.2 magnitude pruning + fine-tune
+│   ├── 5_3_distillation.ipynb                         # 5.3 knowledge distillation
+│   ├── 5_4_weight_sharing.ipynb                       # 5.4 weight sharing (k-means)
+│   └── 5_5_compression_comparison.ipynb               # 5.5 сводное сравнение методов сжатия
 ├── outputs/
 │   ├── linear_regression/{val,test}/                  # графики по каждому эксперименту
 │   ├── xgboost/{val,test}/
 │   ├── gru/{val,test}/
 │   ├── cnn/{val,test}/
 │   ├── transformer/{val,test}/
-│   └── comparison/                                    # сводные метрики и графики сравнения
+│   ├── comparison/                                    # сводные метрики и графики сравнения 4.1/4.2
+│   └── compression/                                   # результаты раздела 5
+│       ├── teacher_tcn.pth                            # кешированный обученный учитель
+│       ├── quantization/  (metrics.csv, quantization.png)
+│       ├── pruning/       (metrics.csv, pruning.png)
+│       ├── distillation/  (metrics.csv, distillation.png)
+│       ├── weight_sharing/(metrics.csv, weight_sharing.png, weight_distribution.png)
+│       └── comparison/    (metrics.csv, comparison.png, pareto.png)
 └── requirements.txt
 ```
 
@@ -380,3 +400,134 @@ python scripts/benchmark.py
 * `flat_30W_No_Fan` — в train только 2 No_Fan записи (10 W, 20 W),
   и они ниже по мощности, чем тестовая.  Это тоже структурная экстраполяция;
   модели предсказывают разумно, но без точной шкалы.
+
+## Раздел 5 — Методы сжатия моделей
+
+Цель раздела — показать, насколько можно уменьшить лучшую seq-модель
+(`CompactTCN`, 26 305 параметров, ~123 KB на диске) без существенной
+потери качества.  Все методы применяются к одному и тому же «учителю»
+(`outputs/compression/teacher_tcn.pth`) на тех же v3-фичах и том же сплите.
+
+Каждый метод реализован как самостоятельный модуль в `compression/` и
+демонстрируется отдельным ноутбуком `notebooks/5_X_*.ipynb`.
+Итоговое сравнение — `notebooks/5_5_compression_comparison.ipynb`.
+
+| метод                              | реализация (`compression/...`)         | ноутбук                       |
+|------------------------------------|-----------------------------------------|-------------------------------|
+| Квантование (PTQ INT8)             | `quantization.py`                       | `5_1_quantization.ipynb`      |
+| Pruning (magnitude + fine-tune)    | `pruning.py`                            | `5_2_pruning.ipynb`           |
+| Knowledge distillation             | `distillation.py`                       | `5_3_distillation.ipynb`      |
+| Weight sharing (k-means)           | `weight_sharing.py`                     | `5_4_weight_sharing.ipynb`    |
+
+### 5.1 Квантование (Post-Training Quantization)
+
+Два режима:
+* **Dynamic INT8** (`apply_dynamic_quantization`, обёртка над
+  `torch.ao.quantization.quantize_dynamic`).  Работает только для
+  `nn.Linear` / `nn.LSTM` / `nn.GRU` / `nn.RNN`; `Conv1d` PyTorch'ом
+  динамически *не* квантуется, поэтому для нашего `CompactTCN` эффект
+  виден только если заменить `head` на `nn.Linear` (что мы и
+  демонстрируем в ноутбуке).
+* **Simulated static INT8** (`apply_static_quantization_simulated`).
+  Округляет веса каждого `Conv1d`/`Linear` к 256-шаговой сетке
+  `[-max, +max]` (симметрично, per-tensor).  Биас оставляем в float32.
+  Это *симуляция*: модель в памяти остаётся float32, но точность весов
+  эквивалентна 8 битам, поэтому изменение метрик честное; размер на
+  диске считаем отдельно через `quantization_size_breakdown`.
+
+### 5.2 Magnitude pruning + fine-tune
+
+Глобальное (`apply_global_magnitude_pruning`) и порайонное
+(`apply_layerwise_magnitude_pruning`) обнуление весов с наименьшей
+абсолютной величиной (используем `torch.nn.utils.prune.L1Unstructured`).
+После pruning делаем **fine-tune с замораживанием нулей** —
+`finetune_pruned_model` зануляет градиенты на тех же позициях и
+домножает веса на маску после каждого шага, поэтому sparsity
+сохраняется до самого конца обучения.  Без fine-tune > 30 % sparsity
+уже сильно ломает регрессию; с ним 70 % держится в разумных пределах.
+Размер модели после pruning оцениваем по sparse-CSR-кодировке
+(`compressed_size_bytes`).
+
+### 5.3 Knowledge distillation
+
+Студент — `CompactTCN(channels=12, dilations=(1,2,4))` (около
+3 200 параметров, ~ 8× меньше учителя).  Учитель заморожен и
+используется только для генерации soft-target'ов.  Лосс:
+
+> `loss = α·MSE(student, ground_truth) + (1−α)·MSE(student, teacher_pred)`
+
+оба MSE считаются по маске реальных таймстепов
+(`compression.utils.masked_mse`).  В ноутбуке сравниваем α=1.0
+(чистый supervised) и α=0.5 (классический distillation) при
+одинаковых остальных гиперпараметрах.
+
+### 5.4 Weight sharing (k-means)
+
+Каждый `Conv1d`/`Linear` пропускается через `KMeans(n_clusters=N)` по
+векторизованному `weight.flatten()`; затем веса заменяются на ближайшие
+центроиды.  При N = 16 каждый вес кодируется 4 битами + общая таблица
+центроидов (`N · 4` байт на слой) — эффективный размер мы считаем как
+`ceil(log2(N)·n_w / 8) + 4·N` (см. `WeightSharingResult.indexed_bytes`).
+В ноутбуке прогоняем N = 256 / 64 / 16 / 8 / 4 и смотрим, где точность
+сваливается.
+
+### Сводные результаты
+
+`outputs/compression/comparison/metrics.csv` (test-метрики из
+`5_5_compression_comparison.ipynb`):
+
+| метод                        | params  | size, KB | test RMSE, °C | test R² | сжатие vs fp32 |
+|------------------------------|--------:|---------:|--------------:|--------:|---------------:|
+| fp32 baseline (`CompactTCN`) |  26 305 |   123.5  |     8.23      | 0.734   |   1.0×         |
+| quantization (int8 sim)      |  26 305 |    28.0  |     8.16      | 0.738   |   4.4×         |
+| pruning 70 % + fine-tune     |  26 305 |    62.9  |    11.29      | 0.499   |   2.0×         |
+| **distillation, 12-ch student** |  **3 169** | **26.2** | **6.73** | **0.822** |   **4.7×**     |
+| **weight sharing, k=16 (4 bit)** | 26 305 | **13.1** | 7.65 | 0.770 | **9.4×**       |
+
+**Что показывают результаты:**
+
+* **Weight sharing (k=16)** — лучший по компрессии: **9.4×** при
+  *улучшении* test RMSE (7.65 vs 8.23) — кластеризация работает как
+  слабый регуляризатор и слегка чистит зашумлённые веса.
+* **Knowledge distillation** — лучший по итоговому качеству: **8×**
+  меньше параметров (3 169 vs 26 305) и **−18 %** test RMSE
+  (6.73 vs 8.23).  Маленький TCN под учителем учится лучше, чем
+  учитель сам по себе — обычная история для маленьких студентов на
+  ограниченных данных.
+* **Static INT8** — простой и почти бесплатный «по умолчанию»: **4.4×**
+  сжатия при ≈ 0 потере точности (test RMSE 8.16 vs 8.23).
+* **Pruning 70 %** — единственный метод, у которого качество заметно
+  падает (11.29 vs 8.23).  На таком маленьком датасете (27 train-окон)
+  70 % sparsity — это очень агрессивно; 30 / 50 % дают RMSE ≈ 9–10 °C
+  при компрессии 1.5–2×.
+
+Полный sweep по уровням sparsity и k-кластеров есть в соответствующих
+ноутбуках (5.2 / 5.4) и в их CSV-файлах в `outputs/compression/`.
+
+### Запуск раздела 5
+
+```bash
+# по порядку (каждый ноутбук подтягивает учителя из кеша или обучает
+# его сам ~ 15 с при первом запуске):
+jupyter nbconvert --to notebook --execute --inplace notebooks/5_1_quantization.ipynb
+jupyter nbconvert --to notebook --execute --inplace notebooks/5_2_pruning.ipynb
+jupyter nbconvert --to notebook --execute --inplace notebooks/5_3_distillation.ipynb
+jupyter nbconvert --to notebook --execute --inplace notebooks/5_4_weight_sharing.ipynb
+jupyter nbconvert --to notebook --execute --inplace notebooks/5_5_compression_comparison.ipynb
+```
+
+Получить инстанс из Python без ноутбука:
+
+```python
+from compression import (
+    prepare_seq_dataset, train_or_load_teacher,
+    apply_static_quantization_simulated,
+    apply_global_magnitude_pruning, finetune_pruned_model,
+    build_compact_student, train_with_distillation, DistillationConfig,
+    apply_weight_sharing,
+)
+splits  = prepare_seq_dataset()
+teacher = train_or_load_teacher(splits, 'outputs/compression/teacher_tcn.pth')
+# и дальше выбирайте свой метод сжатия — все функции принимают модель
+# и возвращают её сжатый вариант (либо обучают student в случае distillation).
+```
