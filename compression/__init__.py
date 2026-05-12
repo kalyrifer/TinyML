@@ -52,6 +52,22 @@ from .weight_sharing import (
     apply_weight_sharing,
     total_compression_size,
 )
+from .multi_model import (
+    BaseModelHandler,
+    CNNHandler,
+    CompactGRU,
+    CompactTransformer,
+    CompressionResult,
+    GRUHandler,
+    LinearRegressionHandler,
+    SeqTorchHandler,
+    TabularSplits,
+    TransformerHandler,
+    XGBoostHandler,
+    build_all_handlers,
+    prepare_tabular_dataset,
+    train_seq_model,
+)
 
 __all__ = [
     # utils / архитектуры
@@ -87,4 +103,19 @@ __all__ = [
     "WeightSharingResult",
     "apply_weight_sharing",
     "total_compression_size",
+    # multi-model API (все 5 моделей × 4 метода)
+    "BaseModelHandler",
+    "CNNHandler",
+    "CompactGRU",
+    "CompactTransformer",
+    "CompressionResult",
+    "GRUHandler",
+    "LinearRegressionHandler",
+    "SeqTorchHandler",
+    "TabularSplits",
+    "TransformerHandler",
+    "XGBoostHandler",
+    "build_all_handlers",
+    "prepare_tabular_dataset",
+    "train_seq_model",
 ]
