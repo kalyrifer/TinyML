@@ -57,6 +57,7 @@ import torch.nn as nn
 from models.data_loader import build_feature_matrix_v3, fit_t_inf_lookup
 from models.plotting import regression_metrics
 
+from .device import describe_device, pick_device, xgb_device_kwargs
 from .distillation import DistillationConfig, train_with_distillation
 from .pruning import (
     apply_global_magnitude_pruning,
@@ -279,7 +280,7 @@ def prepare_tabular_dataset(
 # Базовый класс хэндлера
 # =====================================================================
 
-class BaseModelHandler:
+class BaseModelHandler:  # type: ignore[no-redef]
     """Базовый хэндлер: общий интерфейс для всех 5 моделей.
 
     Конкретный наследник переопределяет:
@@ -299,9 +300,14 @@ class BaseModelHandler:
     name: str
     label: str
 
-    def __init__(self, cache_dir: Path):
+    def __init__(self, cache_dir: Path, *, device: torch.device | str | None = None):
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        if device is None:
+            device = pick_device()
+        if not isinstance(device, torch.device):
+            device = torch.device(device)
+        self.device: torch.device = device
         self._baseline: Any = None
 
     # --- интерфейс «обязателен для наследника» --------------------
@@ -409,8 +415,9 @@ class SeqTorchHandler(BaseModelHandler):
     """
 
     def __init__(self, name: str, label: str, cache_dir: Path,
-                 splits: SeqSplits):
-        super().__init__(cache_dir)
+                 splits: SeqSplits, *,
+                 device: torch.device | str | None = None):
+        super().__init__(cache_dir, device=device)
         self.name = name
         self.label = label
         self.splits = splits
@@ -428,12 +435,13 @@ class SeqTorchHandler(BaseModelHandler):
                     log_every=0)
 
     def _train_baseline(self) -> nn.Module:
-        """Обучение через стандартный цикл `train_seq_model`."""
+        """Обучение через стандартный цикл `train_seq_model` на ``self.device``."""
 
         model = self._build_model()
         train_seq_model(
             model,
             self.splits,
+            device=self.device,
             **self._train_kwargs(),
         )
         return model
@@ -457,10 +465,12 @@ class SeqTorchHandler(BaseModelHandler):
         except RuntimeError:
             return None
         model.eval()
-        return model
+        return model.to(self.device)
 
     def _save_cached(self, model: nn.Module) -> None:
-        torch.save(model.state_dict(), self._cache_path())
+        # сериализуем всегда с CPU, чтобы кеш был безболезненный при любом железе
+        torch.save({k: v.detach().cpu() for k, v in model.state_dict().items()},
+                   self._cache_path())
 
     # --- метрики --------------------------------------------------
 
@@ -474,9 +484,9 @@ class SeqTorchHandler(BaseModelHandler):
         else:
             raise ValueError(split)
         return (
-            torch.tensor(n.x),
-            torch.tensor(n.y),
-            torch.tensor(n.mask),
+            torch.tensor(n.x).to(self.device),
+            torch.tensor(n.y).to(self.device),
+            torch.tensor(n.mask).to(self.device),
         )
 
     def evaluate(self, model: nn.Module) -> dict[str, dict[str, float]]:
@@ -494,8 +504,23 @@ class SeqTorchHandler(BaseModelHandler):
         return count_parameters(model)
 
     def measure_inference_ms(self, model: nn.Module) -> float:
+        """Инференс мерим на устройстве модели.
+
+        Квантованные модели (`quantize_dynamic`) живут на CPU — ими меряем на CPU.
+        Остальные модели переводим на ``self.device`` (CUDA, если выбрана).
+        """
+
+        if _is_quantized(model):
+            device = torch.device("cpu")
+        else:
+            try:
+                device = next(model.parameters()).device
+            except StopIteration:
+                device = self.device
+            if device.type == "cpu":
+                device = self.device  # явно переводим на выбранное устройство
         X_te, _, _ = self._tensors("test")
-        return benchmark_inference(model, X_te, n_warmup=3, n_iter=10) * 1000.0
+        return benchmark_inference(model, X_te, n_warmup=3, n_iter=10, device=device) * 1000.0
 
     # --- сжатие ---------------------------------------------------
 
@@ -503,18 +528,21 @@ class SeqTorchHandler(BaseModelHandler):
         """``mode='dynamic'`` — `quantize_dynamic` (работает для
         Linear/GRU; для чистого CNN ничего не меняет);
         ``mode='static_sim'`` — округление весов Conv1d/Linear к INT8 (per-tensor).
+
+        Для режима ``dynamic`` baseline принудительно переводится на CPU —
+        PyTorch INT8-квантование (FBGEMM/QNNPACK) работает только на CPU.
         """
 
         baseline = self.prepare()
         baseline_size = self.measure_size_bytes(baseline)
 
         if mode == "dynamic":
-            qm = apply_dynamic_quantization(baseline)
+            qm = apply_dynamic_quantization(copy.deepcopy(baseline).cpu())
             size = measure_storage_bytes(qm)
             variant = "dynamic_int8"
-            note = "torch.ao.quantization.quantize_dynamic (Linear+GRU)"
+            note = "torch.ao.quantization.quantize_dynamic (Linear+GRU) — инференс CPU"
         elif mode == "static_sim":
-            qm = apply_static_quantization_simulated(baseline)
+            qm = apply_static_quantization_simulated(baseline).to(self.device)
             br = quantization_size_breakdown(baseline)
             # «эффективный» размер — теоретический int8-state_dict
             size = br["quantized_bytes"]
@@ -553,7 +581,7 @@ class SeqTorchHandler(BaseModelHandler):
         baseline = self.prepare()
         baseline_size = self.measure_size_bytes(baseline)
 
-        pruned = apply_global_magnitude_pruning(baseline, amount=amount)
+        pruned = apply_global_magnitude_pruning(baseline, amount=amount).to(self.device)
 
         X_tr, Y_tr, M_tr = self._tensors("train")
         X_va, Y_va, M_va = self._tensors("val")
@@ -564,6 +592,7 @@ class SeqTorchHandler(BaseModelHandler):
                 x_train=X_tr, y_train=Y_tr, mask_train=M_tr,
                 x_val=X_va,   y_val=Y_va,   mask_val=M_va,
                 epochs=finetune_epochs, log_every=0,
+                device=self.device,
             )
 
         sp = measure_sparsity(pruned)["total"]
@@ -621,12 +650,14 @@ class SeqTorchHandler(BaseModelHandler):
         teacher = self.prepare()
         baseline_size = self.measure_size_bytes(teacher)
 
-        student = self._build_student()
+        student = self._build_student().to(self.device)
+        teacher = teacher.to(self.device)
 
         X_tr, Y_tr, M_tr = self._tensors("train")
         config = DistillationConfig(
             alpha=alpha, epochs=epochs, lr=lr, batch_size=batch_size,
             log_every=0, seed=42,
+            device=str(self.device),
         )
         train_with_distillation(
             student, teacher,
@@ -661,7 +692,11 @@ class SeqTorchHandler(BaseModelHandler):
         baseline = self.prepare()
         baseline_size = self.measure_size_bytes(baseline)
 
-        ws_model, infos = apply_weight_sharing(baseline, n_clusters=k, seed=0)
+        # k-means работает на sklearn (CPU), поэтому временно вынимаем веса на CPU,
+        # а после кластеризации возвращаем на self.device.
+        baseline_cpu = copy.deepcopy(baseline).cpu()
+        ws_model, infos = apply_weight_sharing(baseline_cpu, n_clusters=k, seed=0)
+        ws_model = ws_model.to(self.device)
         sizes = total_compression_size(infos)
         # Эффективный размер — индексы + таблица центроидов.  Биас / BN
         # остаются float32, но они малы.
@@ -703,20 +738,29 @@ def train_seq_model(
     patience: int = 30,
     log_every: int = 0,
     seed: int = 42,
+    device: torch.device | str | None = None,
 ) -> dict[str, list[float]]:
     """Обучение seq-модели той же схемой, что в `4_2_*.ipynb`:
     Adam + cosine LR + early stopping по val.  Сохраняет лучший state_dict.
+
+    Если ``device`` не указан — CUDA, если доступна, иначе CPU.
     """
+
+    if device is None:
+        device = pick_device()
+    if not isinstance(device, torch.device):
+        device = torch.device(device)
 
     torch.manual_seed(seed)
     np.random.seed(seed)
 
-    X_tr = torch.tensor(splits.train_n.x)
-    Y_tr = torch.tensor(splits.train_n.y)
-    M_tr = torch.tensor(splits.train_n.mask)
-    X_va = torch.tensor(splits.val_n.x)
-    Y_va = torch.tensor(splits.val_n.y)
-    M_va = torch.tensor(splits.val_n.mask)
+    model = model.to(device)
+    X_tr = torch.tensor(splits.train_n.x).to(device)
+    Y_tr = torch.tensor(splits.train_n.y).to(device)
+    M_tr = torch.tensor(splits.train_n.mask).to(device)
+    X_va = torch.tensor(splits.val_n.x).to(device)
+    Y_va = torch.tensor(splits.val_n.y).to(device)
+    M_va = torch.tensor(splits.val_n.mask).to(device)
 
     opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
@@ -755,6 +799,22 @@ def train_seq_model(
     if best_state is not None:
         model.load_state_dict(best_state)
     return {"train": train_hist, "val": val_hist}
+
+
+# --- helpers для определения квантованных моделей --------------------
+
+def _is_quantized(model: nn.Module) -> bool:
+    """True, если в модели есть хотя бы один квантованный слой из `torch.ao.nn.quantized`.
+
+    Такие модули лежат в пространстве имён ``torch.ao.nn.quantized.*`` —
+    этого достаточно, чтобы отличить «настоящее» INT8-квантование от обычных fp-весов.
+    """
+
+    for m in model.modules():
+        mod_name = type(m).__module__ or ""
+        if mod_name.startswith("torch.ao.nn.quantized") or mod_name.startswith("torch.nn.quantized"):
+            return True
+    return False
 
 
 # --- helpers для квантования GRU --------------------------------------
@@ -862,8 +922,9 @@ def _prune_recurrent_weights(model: nn.Module, *, amount: float) -> int:
 class GRUHandler(SeqTorchHandler):
     """GRU из `4_2_gru.ipynb`."""
 
-    def __init__(self, cache_dir: Path, splits: SeqSplits):
-        super().__init__("gru", "GRU (hidden=32)", cache_dir, splits)
+    def __init__(self, cache_dir: Path, splits: SeqSplits, *,
+                 device: torch.device | str | None = None):
+        super().__init__("gru", "GRU (hidden=32)", cache_dir, splits, device=device)
 
     def _build_model(self) -> nn.Module:
         return CompactGRU(n_features=self.splits.n_features, hidden=32, num_layers=1)
@@ -886,13 +947,15 @@ class GRUHandler(SeqTorchHandler):
         baseline_size = self.measure_size_bytes(baseline)
 
         if mode == "dynamic":
-            qm = apply_dynamic_quantization(baseline, layer_types=(nn.Linear, nn.GRU))
+            # quantize_dynamic работает только на CPU — явно переводим бэйзлайн
+            qm = apply_dynamic_quantization(copy.deepcopy(baseline).cpu(),
+                                            layer_types=(nn.Linear, nn.GRU))
             size = measure_storage_bytes(qm)
             variant = "dynamic_int8(Linear+GRU)"
-            note = "quantize_dynamic для всех Linear и nn.GRU"
+            note = "quantize_dynamic для всех Linear и nn.GRU — инференс CPU"
         else:
             # симулированный INT8 — для head Linear; nn.GRU обрабатываем вручную
-            qm = _seq_quantize_static_with_gru(baseline)
+            qm = _seq_quantize_static_with_gru(baseline).to(self.device)
             size = _seq_size_with_gru_int8(qm)
             variant = "simulated_int8(+GRU manual)"
             note = "симулированное INT8 для Linear+Conv1d+nn.GRU.weight_*"
@@ -921,7 +984,7 @@ class GRUHandler(SeqTorchHandler):
         baseline = self.prepare()
         baseline_size = self.measure_size_bytes(baseline)
 
-        pruned = apply_global_magnitude_pruning(baseline, amount=amount)
+        pruned = apply_global_magnitude_pruning(baseline, amount=amount).to(self.device)
         zeroed_extra = _prune_recurrent_weights(pruned, amount=amount)
 
         X_tr, Y_tr, M_tr = self._tensors("train")
@@ -944,6 +1007,7 @@ class GRUHandler(SeqTorchHandler):
                 x_train=X_tr, y_train=Y_tr, mask_train=M_tr,
                 x_val=X_va,   y_val=Y_va,   mask_val=M_va,
                 epochs=finetune_epochs, log_every=0,
+                device=self.device,
             )
             # Перезанулим рекуррентные нули после finetune (Linear/Conv1d
             # сохраняются автоматически за счёт masking в `_finetune`).
@@ -1000,8 +1064,10 @@ class GRUHandler(SeqTorchHandler):
         baseline = self.prepare()
         baseline_size = self.measure_size_bytes(baseline)
 
+        # k-means через sklearn (CPU); переводим на CPU на время кластеризации.
+        baseline_cpu = copy.deepcopy(baseline).cpu()
         # 1) k-means по head Linear (стандартная функция)
-        ws_model, std_infos = apply_weight_sharing(baseline, n_clusters=k, seed=0)
+        ws_model, std_infos = apply_weight_sharing(baseline_cpu, n_clusters=k, seed=0)
         # 2) k-means по weight_ih_*/weight_hh_* у nn.GRU/LSTM/RNN
         extra_n_weights = 0
         for module in ws_model.modules():
@@ -1019,6 +1085,7 @@ class GRUHandler(SeqTorchHandler):
         size_extra = int(_m.ceil(bits * extra_n_weights / 8)) + (k * 4 if extra_n_weights else 0)
         size = std_sizes["indexed_bytes"] + size_extra
 
+        ws_model = ws_model.to(self.device)
         metrics = self.evaluate(ws_model)
         return CompressionResult(
             model_name=self.name, method="weight_sharing", variant=f"k={k}",
@@ -1036,9 +1103,10 @@ class GRUHandler(SeqTorchHandler):
 class CNNHandler(SeqTorchHandler):
     """1D CNN / TCN из `4_2_cnn.ipynb` — главная модель раздела."""
 
-    def __init__(self, cache_dir: Path, splits: SeqSplits):
+    def __init__(self, cache_dir: Path, splits: SeqSplits, *,
+                 device: torch.device | str | None = None):
         super().__init__("cnn", "CNN/TCN (32ch, dilations 1·2·4·8)",
-                         cache_dir, splits)
+                         cache_dir, splits, device=device)
 
     def _build_model(self) -> nn.Module:
         return CompactTCN(n_features=self.splits.n_features, channels=32,
@@ -1048,18 +1116,19 @@ class CNNHandler(SeqTorchHandler):
         return dict(epochs=300, lr=3e-3, weight_decay=1e-4, patience=30, log_every=0)
 
     def _train_baseline(self) -> nn.Module:
-        """CNN — переиспользуем готовый `train_compact_tcn`."""
+        """CNN — переиспользуем готовый `train_compact_tcn` на ``self.device``."""
 
-        model, _ = train_compact_tcn(self.splits, **self._train_kwargs())
+        model, _ = train_compact_tcn(self.splits, device=self.device, **self._train_kwargs())
         return model
 
 
 class TransformerHandler(SeqTorchHandler):
     """Transformer из `4_2_transformer.ipynb`."""
 
-    def __init__(self, cache_dir: Path, splits: SeqSplits):
+    def __init__(self, cache_dir: Path, splits: SeqSplits, *,
+                 device: torch.device | str | None = None):
         super().__init__("transformer", "Transformer (d=32, 2 layers, 4 heads)",
-                         cache_dir, splits)
+                         cache_dir, splits, device=device)
 
     def _build_model(self) -> nn.Module:
         return CompactTransformer(n_features=self.splits.n_features,
@@ -1334,8 +1403,9 @@ class XGBoostHandler(BaseModelHandler):
     name = "xgboost"
     label = "XGBoost (depth=3, λ=30, 3000 деревьев + ES)"
 
-    def __init__(self, cache_dir: Path, tab: TabularSplits):
-        super().__init__(cache_dir)
+    def __init__(self, cache_dir: Path, tab: TabularSplits, *,
+                 device: torch.device | str | None = None):
+        super().__init__(cache_dir, device=device)
         self.tab = tab
 
     # --- baseline ----------------------------------
@@ -1356,6 +1426,7 @@ class XGBoostHandler(BaseModelHandler):
             tree_method='hist',
             eval_metric='rmse',
             early_stopping_rounds=80,
+            **xgb_device_kwargs(self.device),
         )
 
     def _train_baseline(self):
@@ -1557,6 +1628,7 @@ class XGBoostHandler(BaseModelHandler):
             n_jobs=-1,
             tree_method='hist',
             eval_metric='rmse',
+            **xgb_device_kwargs(self.device),
         )
         student.fit(self.tab.X_train, y_train_soft, verbose=False)
 
@@ -1662,18 +1734,29 @@ def build_all_handlers(
     cache_dir: Path,
     seq_splits: SeqSplits,
     tab_splits: TabularSplits,
+    device: torch.device | str | None = None,
 ) -> list[BaseModelHandler]:
     """Удобный конструктор: возвращает список из 5 хэндлеров в фиксированном
     порядке (LR → XGBoost → GRU → CNN → Transformer).
+
+    ``device``: устройство для seq-моделей (``"auto"``/``"cuda"``/``"cpu"``).
+    Если не указано — автоматически CUDA при наличии, иначе CPU.  XGBoost
+    также переключается на CUDA, если выбранный device — CUDA.  Linear
+    Regression (sklearn) всегда работает на CPU.
     """
+
+    if device is None:
+        device = pick_device()
+    if not isinstance(device, torch.device):
+        device = torch.device(device)
 
     cache_dir = Path(cache_dir)
     return [
         LinearRegressionHandler(cache_dir, tab_splits),
-        XGBoostHandler(cache_dir, tab_splits),
-        GRUHandler(cache_dir, seq_splits),
-        CNNHandler(cache_dir, seq_splits),
-        TransformerHandler(cache_dir, seq_splits),
+        XGBoostHandler(cache_dir, tab_splits, device=device),
+        GRUHandler(cache_dir, seq_splits, device=device),
+        CNNHandler(cache_dir, seq_splits, device=device),
+        TransformerHandler(cache_dir, seq_splits, device=device),
     ]
 
 

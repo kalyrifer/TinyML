@@ -30,7 +30,11 @@ from .utils import CompactTCN, masked_mse
 
 @dataclass
 class DistillationConfig:
-    """Гиперпараметры distillation-обучения."""
+    """Гиперпараметры distillation-обучения.
+
+    ``device``: ``"auto"`` (по умолчанию) — CUDA, если доступна, иначе CPU;
+    можно явно передать ``"cpu"`` или ``"cuda"``.
+    """
 
     alpha: float = 0.5            # вес true-loss vs teacher-loss
     epochs: int = 60
@@ -39,7 +43,7 @@ class DistillationConfig:
     batch_size: int = 16
     log_every: int = 10
     seed: int = 0
-    device: str = "cpu"
+    device: str = "auto"
 
 
 @dataclass
@@ -95,7 +99,11 @@ def train_with_distillation(
         config = DistillationConfig()
 
     torch.manual_seed(config.seed)
-    device = torch.device(config.device)
+    if config.device == "auto":
+        from .device import pick_device
+        device = pick_device()
+    else:
+        device = torch.device(config.device)
 
     teacher = teacher.to(device).eval()
     for p in teacher.parameters():

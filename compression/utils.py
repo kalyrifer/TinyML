@@ -182,15 +182,35 @@ def benchmark_inference(
     *,
     n_warmup: int = 3,
     n_iter: int = 10,
+    device: torch.device | str | None = None,
 ) -> float:
-    """Среднее время одного forward (секунды) на CPU."""
+    """Среднее время одного forward (секунды) на выбранном устройстве.
 
+    Если ``device`` не указан, берётся ``device`` первого параметра модели.
+    Для CUDA-устройства используется ``torch.cuda.synchronize`` вокруг
+    замера, чтобы получить честное время вместо асинхронного launch'а.
+    """
+
+    if device is None:
+        try:
+            device = next(model.parameters()).device
+        except StopIteration:
+            device = torch.device("cpu")
+    if not isinstance(device, torch.device):
+        device = torch.device(device)
+
+    model = model.to(device)
+    x = x.to(device)
     model.eval()
     for _ in range(n_warmup):
         _ = model(x)
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
     t0 = time.perf_counter()
     for _ in range(n_iter):
         _ = model(x)
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
     return (time.perf_counter() - t0) / n_iter
 
 
@@ -214,9 +234,16 @@ def evaluate_seq_model(
     raw_batch: исходный SequenceBatch (нужен для t0 и для конверсии
                предсказанной ΔT в T);
     scaler: тот же FeatureScaler, который использовался при обучении.
+
+    Тензоры автоматически переносятся на устройство модели (``cuda``/`cpu`).
     """
 
     model.eval()
+    try:
+        model_device = next(model.parameters()).device
+    except StopIteration:
+        model_device = torch.device("cpu")
+    norm_batch_x = norm_batch_x.to(model_device)
     pred_norm = model(norm_batch_x).squeeze(-1).cpu().numpy()
     delta_t_pred = scaler.inverse_y(pred_norm) * raw_batch.mask
     y_true, y_pred, _, _ = flatten_predictions(raw_batch, delta_t_pred)
@@ -348,15 +375,29 @@ def train_compact_tcn(
     channels: int = 32,
     dilations: tuple[int, ...] = (1, 2, 4, 8),
     dropout: float = 0.1,
+    device: torch.device | str | None = None,
 ) -> tuple[CompactTCN, dict[str, list[float]]]:
     """Обучает CompactTCN на ``splits`` с теми же гиперпараметрами,
-    что в `notebooks/4_2_cnn.ipynb` (Adam + cosine LR + early stopping)."""
+    что в `notebooks/4_2_cnn.ipynb` (Adam + cosine LR + early stopping).
+
+    Если ``device`` не указан — используется CUDA, если доступна,
+    иначе CPU (через :func:`compression.device.pick_device`).
+    """
+
+    from .device import pick_device
 
     torch.manual_seed(seed)
     np.random.seed(seed)
 
+    if device is None:
+        device = pick_device()
+    if not isinstance(device, torch.device):
+        device = torch.device(device)
+
     X_tr, y_tr, m_tr = _to_tensors(splits.train_n)
     X_va, y_va, m_va = _to_tensors(splits.val_n)
+    X_tr = X_tr.to(device); y_tr = y_tr.to(device); m_tr = m_tr.to(device)
+    X_va = X_va.to(device); y_va = y_va.to(device); m_va = m_va.to(device)
 
     model = CompactTCN(
         n_features=splits.n_features,
@@ -364,7 +405,7 @@ def train_compact_tcn(
         kernel=3,
         dilations=tuple(dilations),
         dropout=dropout,
-    )
+    ).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
 

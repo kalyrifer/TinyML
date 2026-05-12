@@ -58,6 +58,7 @@ from models.data_loader import (
 from compression import (
     prepare_seq_dataset, prepare_tabular_dataset,
     build_all_handlers, CompressionResult,
+    pick_device, describe_device,
 )
 
 torch.manual_seed(42)
@@ -67,8 +68,16 @@ OUT_DIR = REPO_ROOT / 'outputs' / 'compression'
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 CACHE_DIR = OUT_DIR / 'models'
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
+
+# Авто-выбор устройства: CUDA → MPS → CPU.
+# Чтобы принудительно посчитать на CPU, выставьте device = torch.device('cpu') ниже.
+device = pick_device()
 print('REPO_ROOT =', REPO_ROOT)
 print('OUT_DIR   =', OUT_DIR)
+print('DEVICE    =', describe_device(device))
+if device.type == 'cuda':
+    print('           torch.cuda.is_available() =', torch.cuda.is_available(),
+          '| device_count =', torch.cuda.device_count())
 """
 
 CELL_PREPARE_DATA = """
@@ -91,15 +100,21 @@ print('tab:   n_features =', len(tab_splits.feature_names),
       ' test =', tab_splits.X_test.shape)
 
 # 3) Список из 5 хэндлеров (LR, XGB, GRU, CNN, Transformer).
+# Seq-модели (GRU/CNN/Transformer) обучаются на `device`, XGBoost использует это
+# же устройство (device=cuda в XGBRegressor) если выбран CUDA.
+# Linear Regression — всегда CPU (sklearn не поддерживает GPU).
 handlers = build_all_handlers(
     cache_dir=CACHE_DIR,
     seq_splits=seq_splits,
     tab_splits=tab_splits,
+    device=device,
 )
 print()
 print('5 моделей для сжатия:')
 for h in handlers:
-    print(f'  • {h.name:<20s}  {h.label}')
+    dev = getattr(h, 'device', None)
+    dev_str = f' [{dev}]' if dev is not None else ''
+    print(f'  • {h.name:<20s}  {h.label}{dev_str}')
 """
 
 CELL_BASELINE_METRICS = """

@@ -14,6 +14,7 @@
 можно было применять и к другим архитектурам (`GRU`, `Transformer`).
 """
 
+from .device import describe_device, pick_device, xgb_device_kwargs
 from .distillation import (
     DistillationConfig,
     DistillationHistory,
@@ -70,6 +71,10 @@ from .multi_model import (
 )
 
 __all__ = [
+    # device helpers
+    "describe_device",
+    "pick_device",
+    "xgb_device_kwargs",
     # utils / архитектуры
     "BaselineModels",
     "CompactTCN",

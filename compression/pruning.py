@@ -207,6 +207,7 @@ def finetune_pruned_model(
     weight_decay: float = 1e-4,
     pruned_layers: tuple[type, ...] = (nn.Linear, nn.Conv1d),
     log_every: int = 10,
+    device: torch.device | str | None = None,
 ) -> dict[str, list[float]]:
     """Дообучает прореженную модель, **держа маски нулей**.
 
@@ -215,7 +216,22 @@ def finetune_pruned_model(
     их разморозить, поэтому мы зануляем градиенты на тех же
     позициях после каждого backward — это эквивалентно ручному
     sparse-обучению.
+
+    Если ``device`` указан (или удалось определить по параметрам модели),
+    модель и тензоры переносятся на это устройство (``cuda``/`cpu`).
     """
+
+    if device is None:
+        try:
+            device = next(model.parameters()).device
+        except StopIteration:
+            device = torch.device("cpu")
+    if not isinstance(device, torch.device):
+        device = torch.device(device)
+    model = model.to(device)
+    x_train = x_train.to(device); y_train = y_train.to(device); mask_train = mask_train.to(device)
+    if x_val is not None:
+        x_val = x_val.to(device); y_val = y_val.to(device); mask_val = mask_val.to(device)
 
     targets = _collect_layers(model, pruned_layers)
     masks = {id(module.weight): (module.weight != 0).float() for module, _ in targets}
