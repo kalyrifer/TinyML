@@ -586,13 +586,28 @@ print('\\nCompression ×:')
 print(pivot_compr.round(2).to_string())
 
 # 3) По модели — лучшая (по test RMSE) комбинация
-def best_per_model(g):
-    sub = g[g['method'] != 'baseline'].dropna(subset=['test_rmse'])
-    if sub.empty:
-        return g.iloc[0]
-    return sub.loc[sub['test_rmse'].idxmin()]
-
-best_by_model = results.groupby('model', group_keys=False).apply(best_per_model)
+# Берём только не-baseline строки с заполненным test_rmse и для каждой модели
+# выбираем индекс с минимальным test_rmse. Если у модели нет ни одного метода
+# сжатия (теоретический случай) — оставляем baseline. Работает без
+# groupby.apply, чтобы не зависеть от того, как pandas трактует индекс/group_keys.
+_sub = results.loc[(results['method'] != 'baseline')].dropna(subset=['test_rmse'])
+_best_idx = _sub.groupby('model')['test_rmse'].idxmin()
+best_by_model = results.loc[_best_idx].copy()
+# Добавим baseline для моделей, у которых не оказалось ни одного метода сжатия.
+_have = set(best_by_model['model'])
+for _m in results['model'].unique():
+    if _m not in _have:
+        _row = results[(results['model'] == _m) & (results['method'] == 'baseline')]
+        if not _row.empty:
+            best_by_model = pd.concat([best_by_model, _row.iloc[[0]]], ignore_index=True)
+# Восстановим порядок моделей как в `results`.
+_order = list(dict.fromkeys(results['model'].tolist()))
+best_by_model = (
+    best_by_model
+    .set_index('model')
+    .reindex([m for m in _order if m in set(best_by_model['model'])])
+    .reset_index()
+)
 best_by_model = best_by_model[['model', 'method', 'variant', 'n_params', 'size_kb',
                                'compression_x', 'test_rmse', 'test_r2', 'inference_ms', 'note']]
 print('\\nЛучший по test RMSE метод сжатия для каждой модели:')
