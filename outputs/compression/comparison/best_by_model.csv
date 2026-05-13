@@ -1,0 +1,6 @@
+model,method,variant,n_params,size_kb,compression_x,test_rmse,test_r2,inference_ms,note
+linear_regression,quantization,simulated_int8,434,0.431640625,7.873303167420814,6.744853762148628,0.7639027013556097,1136.723290000009,round-to-INT8 коэффициенты Ridge (per-tensor)
+xgboost,distillation,student_depth2_n300,1200,263.3564453125,3.256792384964235,10.41182822590853,0.43739973671128274,99.13467000005767,"студент: depth=2, 300 деревьев, обучен на teacher.predict(X_train)"
+gru,distillation,student_α=0.5,1581,9.3251953125,2.856529479526652,13.893069958571413,0.24133257305635436,28.926640000008774,студент 1581 параметров vs teacher 6041
+cnn,weight_sharing,k=16,26305,13.078125,9.441980286738351,7.946812044334143,0.7517776541361655,6.658920000063517,4 bits/вес
+transformer,quantization,simulated_int8,18049,13.03515625,25.78693437219059,13.54973841429069,0.2783662857484629,47.78724999996484,симулированное per-tensor INT8 (веса Conv1d/Linear)

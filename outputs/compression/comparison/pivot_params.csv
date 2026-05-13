@@ -1,0 +1,6 @@
+model,baseline,distillation,pruning,quantization,weight_sharing
+cnn,26305,3169,26305,26305,26305
+gru,6041,1581,6041,56,6041
+linear_regression,434,28,434,434,434
+transformer,18049,2705,18049,18049,18049
+xgboost,5965,1200,1787,5965,5965
