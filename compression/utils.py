@@ -35,6 +35,7 @@ import torch.nn as nn
 from models.data_loader import (
     DEFAULT_TEST_EXPERIMENTS,
     DEFAULT_VAL_EXPERIMENTS,
+    HARD_EXTRAPOLATION_TEST_EXPERIMENTS,
     add_initial_temperature,
     discover_experiments,
     fit_t_inf_lookup,
@@ -216,6 +217,37 @@ def benchmark_inference(
 
 # --- метрики ------------------------------------------------------------
 
+def _rmse_mae_r2(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
+    """RMSE / MAE / R² по двум 1D-массивам в °C (с обработкой ss_tot ≈ 0)."""
+    err = y_true - y_pred
+    rmse = float(np.sqrt(np.mean(err ** 2))) if err.size else float("nan")
+    mae = float(np.mean(np.abs(err))) if err.size else float("nan")
+    ss_res = float(np.sum(err ** 2))
+    ss_tot = float(np.sum((y_true - y_true.mean()) ** 2))
+    r2 = float("nan") if ss_tot < 1e-9 else 1.0 - ss_res / ss_tot
+    return {"rmse": rmse, "mae": mae, "r2": r2}
+
+
+def _metrics_with_no_imm(
+    y_true: np.ndarray,
+    y_pred: np.ndarray,
+    exp_id: np.ndarray,
+    *,
+    exclude: tuple[str, ...] = HARD_EXTRAPOLATION_TEST_EXPERIMENTS,
+) -> dict[str, dict[str, float]]:
+    """Возвращает ``{"all": {...}, "no_imm": {...}}`` — те же RMSE/MAE/R²,
+    но для второго ключа исключены точки экспериментов из ``exclude``."""
+
+    full = _rmse_mae_r2(y_true, y_pred)
+    if not exclude or exp_id.size == 0:
+        return {"all": full, "no_imm": full}
+    keep = ~np.isin(exp_id, list(exclude))
+    if not keep.any():
+        return {"all": full, "no_imm": {"rmse": float("nan"), "mae": float("nan"), "r2": float("nan")}}
+    sub = _rmse_mae_r2(y_true[keep], y_pred[keep])
+    return {"all": full, "no_imm": sub}
+
+
 @torch.no_grad()
 def evaluate_seq_model(
     model: nn.Module,
@@ -223,6 +255,8 @@ def evaluate_seq_model(
     norm_batch_mask: torch.Tensor,
     raw_batch: SequenceBatch,
     scaler: FeatureScaler,
+    *,
+    exclude_experiments: tuple[str, ...] | None = None,
 ) -> dict[str, float]:
     """Считает RMSE / MAE / R² в исходных °C.
 
@@ -234,6 +268,11 @@ def evaluate_seq_model(
     raw_batch: исходный SequenceBatch (нужен для t0 и для конверсии
                предсказанной ΔT в T);
     scaler: тот же FeatureScaler, который использовался при обучении.
+    exclude_experiments: если задано — возвращает словарь с двумя
+                          ключами ``"all"`` и ``"no_imm"`` (тот же набор
+                          точек, но без указанных экспериментов).  Если
+                          None — поведение прежнее: возвращается обычный
+                          плоский словарь ``{"rmse", "mae", "r2"}``.
 
     Тензоры автоматически переносятся на устройство модели (``cuda``/`cpu`).
     """
@@ -246,14 +285,10 @@ def evaluate_seq_model(
     norm_batch_x = norm_batch_x.to(model_device)
     pred_norm = model(norm_batch_x).squeeze(-1).cpu().numpy()
     delta_t_pred = scaler.inverse_y(pred_norm) * raw_batch.mask
-    y_true, y_pred, _, _ = flatten_predictions(raw_batch, delta_t_pred)
-    err = y_true - y_pred
-    rmse = float(np.sqrt(np.mean(err ** 2)))
-    mae = float(np.mean(np.abs(err)))
-    ss_res = float(np.sum(err ** 2))
-    ss_tot = float(np.sum((y_true - y_true.mean()) ** 2))
-    r2 = float("nan") if ss_tot < 1e-9 else 1.0 - ss_res / ss_tot
-    return {"rmse": rmse, "mae": mae, "r2": r2}
+    y_true, y_pred, exp_id, _ = flatten_predictions(raw_batch, delta_t_pred)
+    if exclude_experiments is None:
+        return _rmse_mae_r2(y_true, y_pred)
+    return _metrics_with_no_imm(y_true, y_pred, exp_id, exclude=tuple(exclude_experiments))
 
 
 # --- masked MSE (для обучения) ------------------------------------------
@@ -499,6 +534,8 @@ __all__ = [
     "measure_storage_bytes",
     "benchmark_inference",
     "evaluate_seq_model",
+    "_metrics_with_no_imm",
+    "_rmse_mae_r2",
     "masked_mse",
     "iter_named_modules",
     "prepare_seq_dataset",
