@@ -1,29 +1,29 @@
 model,split,experiment,rmse,mae,r2,nrmse,delta_t,low_variance
-CNN/TCN,val,flat_20W_Fan_50,0.847,0.697,0.982,0.036,23.44,False
+CNN/TCN,val,flat_20W_Fan_50,0.84,0.694,0.982,0.036,23.44,False
 GRU,val,flat_20W_Fan_50,2.252,2.054,0.872,0.096,23.44,False
 Linear Regression,val,flat_20W_Fan_50,1.587,1.514,0.936,0.068,23.44,False
 N-BEATS,val,flat_20W_Fan_50,1.22,1.018,0.962,0.052,23.44,False
 PINN,val,flat_20W_Fan_50,0.569,0.468,0.992,0.024,23.44,False
 Transformer,val,flat_20W_Fan_50,2.707,2.092,0.814,0.115,23.44,False
-XGBoost,val,flat_20W_Fan_50,5.582,5.19,0.208,0.238,23.44,False
-CNN/TCN,val,flat_70W_Fan_100,2.958,2.505,-2.358,0.368,8.04,True
+XGBoost,val,flat_20W_Fan_50,6.113,5.65,0.051,0.261,23.44,False
+CNN/TCN,val,flat_70W_Fan_100,2.882,2.45,-2.188,0.359,8.04,True
 GRU,val,flat_70W_Fan_100,1.721,1.644,-0.137,0.214,8.04,True
 Linear Regression,val,flat_70W_Fan_100,2.843,2.764,-2.117,0.354,8.04,True
 N-BEATS,val,flat_70W_Fan_100,2.509,2.367,-1.416,0.312,8.04,True
 PINN,val,flat_70W_Fan_100,2.919,2.792,-2.269,0.363,8.04,True
 Transformer,val,flat_70W_Fan_100,3.484,3.202,-3.658,0.433,8.04,True
-XGBoost,val,flat_70W_Fan_100,3.339,3.256,-3.3,0.415,8.04,True
-CNN/TCN,val,mc_30W_MC_F100,1.3,1.191,0.629,0.127,10.22,False
+XGBoost,val,flat_70W_Fan_100,3.435,3.356,-3.55,0.427,8.04,True
+CNN/TCN,val,mc_30W_MC_F100,1.277,1.172,0.643,0.125,10.22,False
 GRU,val,mc_30W_MC_F100,0.91,0.757,0.818,0.089,10.22,False
 Linear Regression,val,mc_30W_MC_F100,0.433,0.35,0.959,0.042,10.27,False
 N-BEATS,val,mc_30W_MC_F100,1.059,1.001,0.754,0.104,10.22,False
 PINN,val,mc_30W_MC_F100,0.472,0.401,0.951,0.046,10.22,False
 Transformer,val,mc_30W_MC_F100,0.893,0.722,0.825,0.087,10.22,False
-XGBoost,val,mc_30W_MC_F100,0.438,0.352,0.958,0.043,10.27,False
-CNN/TCN,val,mc_80W_MC_F100,0.964,0.628,0.753,0.136,7.09,True
+XGBoost,val,mc_30W_MC_F100,0.635,0.518,0.911,0.062,10.27,False
+CNN/TCN,val,mc_80W_MC_F100,0.974,0.625,0.748,0.137,7.09,True
 GRU,val,mc_80W_MC_F100,0.599,0.425,0.905,0.085,7.09,True
 Linear Regression,val,mc_80W_MC_F100,0.817,0.629,0.822,0.114,7.18,True
 N-BEATS,val,mc_80W_MC_F100,0.649,0.518,0.888,0.092,7.09,True
 PINN,val,mc_80W_MC_F100,0.784,0.568,0.837,0.111,7.09,True
 Transformer,val,mc_80W_MC_F100,2.172,1.947,-0.255,0.306,7.09,True
-XGBoost,val,mc_80W_MC_F100,0.88,0.78,0.794,0.123,7.18,True
+XGBoost,val,mc_80W_MC_F100,1.022,0.932,0.722,0.142,7.18,True
