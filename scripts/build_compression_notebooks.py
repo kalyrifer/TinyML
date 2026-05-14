@@ -66,8 +66,13 @@ np.random.seed(42)
 
 OUT_DIR = REPO_ROOT / 'outputs' / 'compression'
 OUT_DIR.mkdir(parents=True, exist_ok=True)
-CACHE_DIR = OUT_DIR / 'models'
+# Baseline-модели из раздела 4 лежат в outputs/models/ — раздел 5
+# их подгружает, не переобучая.  Сжатые версии сохраняются в
+# outputs/models_compression/<model>/<method>.<ext>.
+CACHE_DIR = REPO_ROOT / 'outputs' / 'models'
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
+COMPRESSED_DIR = REPO_ROOT / 'outputs' / 'models_compression'
+COMPRESSED_DIR.mkdir(parents=True, exist_ok=True)
 
 # Авто-выбор устройства: CUDA → MPS → CPU.
 # Чтобы принудительно посчитать на CPU, выставьте device = torch.device('cpu') ниже.
@@ -108,6 +113,7 @@ handlers = build_all_handlers(
     seq_splits=seq_splits,
     tab_splits=tab_splits,
     device=device,
+    compressed_dir=COMPRESSED_DIR,
 )
 print()
 print('5 моделей для сжатия:')

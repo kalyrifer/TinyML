@@ -48,8 +48,23 @@ TinyML_3/
 │   ├── cnn/{val,test}/
 │   ├── transformer/{val,test}/
 │   ├── comparison/                                    # сводные метрики и графики сравнения 4.1/4.2
-│   └── compression/                                   # результаты раздела 5
-│       ├── teacher_tcn.pth                            # кешированный обученный учитель
+│   ├── models/                                        # baseline-веса всех 7 моделей (из раздела 4)
+│   │   ├── linear_regression_baseline.pkl              # pickle Pipeline (sklearn Ridge + poly2 + scaler)
+│   │   ├── xgboost_baseline.json                       # нативный XGBoost JSON
+│   │   ├── gru_baseline.pth                            # torch.save(state_dict)
+│   │   ├── cnn_baseline.pth
+│   │   ├── transformer_baseline.pth
+│   │   ├── pinn_baseline.pth
+│   │   ├── nbeats_baseline.pth
+│   │   └── teacher_tcn.pth                             # кешированный обученный учитель
+│   ├── models_compression/                            # сжатые версии моделей
+│   │   └── <model_name>/                              # по папке на каждую из 7 моделей
+│   │       ├── quantization.<ext>                     # .pth для torch, .pkl для sklearn/XGBoost
+│   │       ├── pruning.<ext>
+│   │       ├── distillation.<ext>
+│   │       ├── weight_sharing.<ext>
+│   │       └── low_rank.<ext>
+│   └── compression/                                   # метрики и графики раздела 5
 │       ├── quantization/  (metrics.csv, quantization.png)
 │       ├── pruning/       (metrics.csv, pruning.png)
 │       ├── distillation/  (metrics.csv, distillation.png)
@@ -482,7 +497,7 @@ python scripts/benchmark.py
 Цель раздела — показать, насколько можно уменьшить лучшую seq-модель
 (`CompactTCN`, 26 305 параметров, ~123 KB на диске) без существенной
 потери качества.  Все методы применяются к одному и тому же «учителю»
-(`outputs/compression/teacher_tcn.pth`) на тех же v3-фичах и том же сплите.
+(`outputs/models/teacher_tcn.pth`) на тех же v3-фичах и том же сплите.
 
 Каждый метод реализован как самостоятельный модуль в `compression/` и
 демонстрируется отдельным ноутбуком `notebooks/5_X_*.ipynb`.
@@ -678,7 +693,7 @@ from compression import (
     apply_weight_sharing,
 )
 splits  = prepare_seq_dataset()
-teacher = train_or_load_teacher(splits, 'outputs/compression/teacher_tcn.pth')
+teacher = train_or_load_teacher(splits, 'outputs/models/teacher_tcn.pth')
 # и дальше выбирайте свой метод сжатия — все функции принимают модель
 # и возвращают её сжатый вариант (либо обучают student в случае distillation).
 ```

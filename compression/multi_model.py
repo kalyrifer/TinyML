@@ -16,7 +16,7 @@
 Дизайн модуля — «хэндлеры»: один класс :class:`BaseModelHandler` на каждую
 модель.  Каждый хэндлер умеет:
 
-* :meth:`prepare` — обучить (или подтянуть из кеша ``outputs/compression/<name>/``)
+* :meth:`prepare` — обучить (или подтянуть из кеша ``outputs/models/``)
   baseline-модель.
 * :meth:`baseline_metrics` — посчитать ``params / size / val_rmse / test_rmse /
   inference_ms`` для baseline.
@@ -473,23 +473,86 @@ class BaseModelHandler:  # type: ignore[no-redef]
       * Методы ``compress_*`` (по умолчанию возвращают «N/A» — наследник
         переопределяет нужные).
 
-    Хэндлер кеширует baseline-модель в ``cache_dir`` через ``torch.save``
-    / ``pickle.dumps`` (выбор за наследником).  Кеширование позволяет
-    запускать ноутбуки 5.x повторно за единицы секунд.
+    Хэндлер кеширует baseline-модель в ``cache_dir`` (по умолчанию
+    ``outputs/models``) через ``torch.save`` / ``pickle.dumps`` (выбор
+    за наследником).  Сжатые модели сохраняются в
+    ``compressed_dir/<name>/<method>.<ext>`` — каждый раз перезаписывая
+    предыдущий файл.  Кеширование позволяет запускать ноутбуки 5.x
+    повторно за единицы секунд.
     """
 
     name: str
     label: str
 
-    def __init__(self, cache_dir: Path, *, device: torch.device | str | None = None):
+    def __init__(
+        self,
+        cache_dir: Path,
+        *,
+        device: torch.device | str | None = None,
+        compressed_dir: Path | str | None = None,
+    ):
         self.cache_dir = Path(cache_dir)
         self.cache_dir.mkdir(parents=True, exist_ok=True)
+        if compressed_dir is None:
+            # По умолчанию кладём сжатые модели рядом с кешом —
+            # ``<cache_dir>/../models_compression``, либо в подпапку
+            # ``compressed`` если cache_dir не выглядит как ``outputs/models``.
+            parent = self.cache_dir.parent
+            if self.cache_dir.name == "models":
+                self.compressed_dir = parent / "models_compression"
+            else:
+                self.compressed_dir = self.cache_dir / "compressed"
+        else:
+            self.compressed_dir = Path(compressed_dir)
+        self.compressed_dir.mkdir(parents=True, exist_ok=True)
         if device is None:
             device = pick_device()
         if not isinstance(device, torch.device):
             device = torch.device(device)
         self.device: torch.device = device
         self._baseline: Any = None
+
+    # --- сохранение сжатых моделей --------------------------------
+
+    def _compressed_path(self, method: str, ext: str) -> Path:
+        """Путь до сжатой модели: ``compressed_dir/<name>/<method>.<ext>``."""
+
+        out_dir = self.compressed_dir / self.name
+        out_dir.mkdir(parents=True, exist_ok=True)
+        return out_dir / f"{method}.{ext}"
+
+    def _save_compressed(self, method: str, model: Any) -> Path | None:
+        """Сохраняет сжатую модель в ``compressed_dir/<name>/<method>.<ext>``.
+
+        * ``torch.nn.Module`` → ``state_dict`` через ``torch.save`` в ``.pth``
+          (fallback — pickle всего модуля для моделей с нестандартным
+          API сериализации, например ``quantize_dynamic``).
+        * Всё остальное (sklearn Pipeline, XGBoost с патченным
+          ``predict``) → ``pickle.dumps`` в ``.pkl``.
+
+        Возвращает путь до сохранённого файла либо ``None``, если
+        сериализация не удалась (мы не хотим ронять весь sweep из-за
+        неподдерживаемого формата — метрики уже посчитаны).
+        """
+
+        try:
+            if isinstance(model, torch.nn.Module):
+                path = self._compressed_path(method, "pth")
+                try:
+                    state = {k: v.detach().cpu() for k, v in model.state_dict().items()}
+                    torch.save(state, path)
+                except Exception:
+                    # quantize_dynamic и т.п. — fallback: сохраняем модуль целиком.
+                    torch.save(model, path)
+                return path
+            # sklearn / XGBoost с подменённым predict — pickle сохраняет
+            # все instance-атрибуты и bound-методы.
+            path = self._compressed_path(method, "pkl")
+            path.write_bytes(pickle.dumps(model))
+            return path
+        except Exception as e:  # pragma: no cover
+            print(f"  [warn] не удалось сохранить сжатую модель {self.name}/{method}: {e!r}")
+            return None
 
     # --- интерфейс «обязателен для наследника» --------------------
 
@@ -609,8 +672,9 @@ class SeqTorchHandler(BaseModelHandler):
 
     def __init__(self, name: str, label: str, cache_dir: Path,
                  splits: SeqSplits, *,
-                 device: torch.device | str | None = None):
-        super().__init__(cache_dir, device=device)
+                 device: torch.device | str | None = None,
+                 compressed_dir: Path | str | None = None):
+        super().__init__(cache_dir, device=device, compressed_dir=compressed_dir)
         self.name = name
         self.label = label
         self.splits = splits
@@ -750,6 +814,7 @@ class SeqTorchHandler(BaseModelHandler):
             raise ValueError(mode)
 
         metrics = self.evaluate(qm)
+        self._save_compressed("quantization", qm)
         return CompressionResult(
             model_name=self.name,
             method="quantization",
@@ -802,6 +867,7 @@ class SeqTorchHandler(BaseModelHandler):
         size = sizes["sparse_csr_fp32_bytes"]
 
         metrics = self.evaluate(pruned)
+        self._save_compressed("pruning", pruned)
         return CompressionResult(
             model_name=self.name,
             method="pruning",
@@ -872,6 +938,7 @@ class SeqTorchHandler(BaseModelHandler):
         size = measure_storage_bytes(student)
         metrics = self.evaluate(student)
         student_params = count_parameters(student)
+        self._save_compressed("distillation", student)
         return CompressionResult(
             model_name=self.name,
             method="distillation",
@@ -912,6 +979,7 @@ class SeqTorchHandler(BaseModelHandler):
             size = baseline_size  # fallback (не должно срабатывать)
 
         metrics = self.evaluate(ws_model)
+        self._save_compressed("weight_sharing", ws_model)
         return CompressionResult(
             model_name=self.name,
             method="weight_sharing",
@@ -996,6 +1064,7 @@ class SeqTorchHandler(BaseModelHandler):
 
         size = low_rank_size_bytes(lr_model)
         metrics = self.evaluate(lr_model)
+        self._save_compressed("low_rank", lr_model)
         return CompressionResult(
             model_name=self.name,
             method="low_rank",
@@ -1210,8 +1279,10 @@ class GRUHandler(SeqTorchHandler):
 
     def __init__(self, cache_dir: Path, splits: SeqSplits, *,
                  device: torch.device | str | None = None,
-                 hidden: int = 48):
-        super().__init__("gru", f"GRU (hidden={hidden})", cache_dir, splits, device=device)
+                 hidden: int = 48,
+                 compressed_dir: Path | str | None = None):
+        super().__init__("gru", f"GRU (hidden={hidden})", cache_dir, splits,
+                         device=device, compressed_dir=compressed_dir)
         self.hidden = hidden
 
     def _build_model(self) -> nn.Module:
@@ -1251,6 +1322,7 @@ class GRUHandler(SeqTorchHandler):
             note = "симулированное INT8 для Linear+Conv1d+nn.GRU.weight_*"
 
         metrics = self.evaluate(qm)
+        self._save_compressed("quantization", qm)
         return CompressionResult(
             model_name=self.name, method="quantization", variant=variant,
             n_params=self.count_params(qm),
@@ -1330,6 +1402,7 @@ class GRUHandler(SeqTorchHandler):
         size = sizes["sparse_csr_fp32_bytes"] + rec_extra_bytes
 
         metrics = self.evaluate(pruned)
+        self._save_compressed("pruning", pruned)
         return CompressionResult(
             model_name=self.name, method="pruning",
             variant=f"global_amount={amount:.2f}+gru",
@@ -1379,6 +1452,7 @@ class GRUHandler(SeqTorchHandler):
 
         ws_model = ws_model.to(self.device)
         metrics = self.evaluate(ws_model)
+        self._save_compressed("weight_sharing", ws_model)
         return CompressionResult(
             model_name=self.name, method="weight_sharing", variant=f"k={k}",
             n_params=self.count_params(ws_model),
@@ -1401,9 +1475,11 @@ class CNNHandler(SeqTorchHandler):
 
     def __init__(self, cache_dir: Path, splits: SeqSplits, *,
                  device: torch.device | str | None = None,
-                 channels: int = 40):
+                 channels: int = 40,
+                 compressed_dir: Path | str | None = None):
         super().__init__("cnn", f"CNN/TCN ({channels}ch, dilations 1·2·4·8)",
-                         cache_dir, splits, device=device)
+                         cache_dir, splits, device=device,
+                         compressed_dir=compressed_dir)
         self.channels = channels
 
     def _build_model(self) -> nn.Module:
@@ -1434,10 +1510,12 @@ class TransformerHandler(SeqTorchHandler):
     def __init__(self, cache_dir: Path, splits: SeqSplits, *,
                  device: torch.device | str | None = None,
                  d_model: int = 32, dim_ff: int = 96,
-                 n_heads: int = 4, n_layers: int = 2):
+                 n_heads: int = 4, n_layers: int = 2,
+                 compressed_dir: Path | str | None = None):
         super().__init__("transformer",
                          f"Transformer (d={d_model}, {n_layers} layers, {n_heads} heads, ff={dim_ff})",
-                         cache_dir, splits, device=device)
+                         cache_dir, splits, device=device,
+                         compressed_dir=compressed_dir)
         self.d_model = d_model
         self.dim_ff = dim_ff
         self.n_heads = n_heads
@@ -1611,10 +1689,11 @@ class PINNHandler(SeqTorchHandler):
         device: torch.device | str | None = None,
         channels: int = 40,
         lambda_phys: float = 0.10,
+        compressed_dir: Path | str | None = None,
     ):
         super().__init__(
             "pinn", f"PINN ({channels}ch + ODE-reg, λ={lambda_phys})",
-            cache_dir, splits, device=device,
+            cache_dir, splits, device=device, compressed_dir=compressed_dir,
         )
         self.channels = channels
         self.lambda_phys = lambda_phys
@@ -1657,11 +1736,12 @@ class NBEATSHandler(SeqTorchHandler):
         hidden: int = 96,
         n_trend_blocks: int = 2,
         n_generic_blocks: int = 4,
+        compressed_dir: Path | str | None = None,
     ):
         super().__init__(
             "nbeats",
             f"N-BEATS-x (H={hidden}, {n_trend_blocks} trend + {n_generic_blocks} generic)",
-            cache_dir, splits, device=device,
+            cache_dir, splits, device=device, compressed_dir=compressed_dir,
         )
         self.hidden = hidden
         self.n_trend = n_trend_blocks
@@ -1769,8 +1849,10 @@ class LinearRegressionHandler(BaseModelHandler):
     name = "linear_regression"
     label = "Linear Regression (Ridge α=10000, v3 + poly2)"
 
-    def __init__(self, cache_dir: Path, tab: TabularSplits, *, alpha: float = 10000.0):
-        super().__init__(cache_dir)
+    def __init__(self, cache_dir: Path, tab: TabularSplits, *,
+                 alpha: float = 10000.0,
+                 compressed_dir: Path | str | None = None):
+        super().__init__(cache_dir, compressed_dir=compressed_dir)
         self.tab = tab
         self.alpha = alpha
 
@@ -1856,6 +1938,7 @@ class LinearRegressionHandler(BaseModelHandler):
         qm = self._clone_with_new_coef(new_coef)
         size = int(coef.size) + 8  # 1 байт/вес + intercept
         metrics = self.evaluate(qm)
+        self._save_compressed("quantization", qm)
         return CompressionResult(
             model_name=self.name, method="quantization", variant="simulated_int8",
             n_params=int(coef.size),
@@ -1884,6 +1967,7 @@ class LinearRegressionHandler(BaseModelHandler):
         # CSR-оценка: nnz * 8 (float64) + nnz * 4 (col idx) + intercept(8)
         size = nnz * 12 + 8
         metrics = self.evaluate(pm)
+        self._save_compressed("pruning", pm)
         return CompressionResult(
             model_name=self.name, method="pruning", variant=f"global_amount={amount:.2f}",
             n_params=int(coef.size),
@@ -1911,6 +1995,7 @@ class LinearRegressionHandler(BaseModelHandler):
 
         size = self.measure_size_bytes(student)
         metrics = self.evaluate(student)
+        self._save_compressed("distillation", student)
         return CompressionResult(
             model_name=self.name, method="distillation",
             variant="student_linear_no_poly",
@@ -1934,6 +2019,7 @@ class LinearRegressionHandler(BaseModelHandler):
         bits = math.log2(k)
         size = int(math.ceil(bits * n / 8)) + k * 8 + 8  # индексы + таблица + intercept
         metrics = self.evaluate(wm)
+        self._save_compressed("weight_sharing", wm)
         return CompressionResult(
             model_name=self.name, method="weight_sharing", variant=f"k={k}",
             n_params=n,
@@ -1979,6 +2065,7 @@ class LinearRegressionHandler(BaseModelHandler):
         lrm = self._clone_with_new_coef(new_coef)
         size = r * 8 + 8 + 4 * r  # float64 + index (int32) + intercept
         metrics = self.evaluate(lrm)
+        self._save_compressed("low_rank", lrm)
         return CompressionResult(
             model_name=self.name, method="low_rank", variant=f"svd_energy={energy:.2f}",
             n_params=int(coef.size),
@@ -2014,8 +2101,9 @@ class XGBoostHandler(BaseModelHandler):
     label = "XGBoost (depth=3, λ=30, 3000 деревьев + ES)"
 
     def __init__(self, cache_dir: Path, tab: TabularSplits, *,
-                 device: torch.device | str | None = None):
-        super().__init__(cache_dir, device=device)
+                 device: torch.device | str | None = None,
+                 compressed_dir: Path | str | None = None):
+        super().__init__(cache_dir, device=device, compressed_dir=compressed_dir)
         self.tab = tab
 
     # --- baseline ----------------------------------
@@ -2176,6 +2264,7 @@ class XGBoostHandler(BaseModelHandler):
         bytes_saved = int(leaves.size) * 3
         size = max(baseline_size - bytes_saved, baseline_size // 4)
         metrics = self.evaluate(qm)
+        self._save_compressed("quantization", qm)
         return CompressionResult(
             model_name=self.name, method="quantization", variant="simulated_int8",
             n_params=int(leaves.size),
@@ -2206,6 +2295,7 @@ class XGBoostHandler(BaseModelHandler):
         # Эффективный размер: пропорционально доле сохранённых деревьев.
         size = max(int(baseline_size * (k_keep / max(n_trees, 1))), 256)
         metrics = self.evaluate(clone)
+        self._save_compressed("pruning", clone)
         return CompressionResult(
             model_name=self.name, method="pruning",
             variant=f"trees_kept={k_keep}/{n_trees}",
@@ -2249,6 +2339,7 @@ class XGBoostHandler(BaseModelHandler):
 
         size = self.measure_size_bytes(student)
         metrics = self.evaluate(student)
+        self._save_compressed("distillation", student)
         return CompressionResult(
             model_name=self.name, method="distillation",
             variant="student_depth2_n300",
@@ -2276,6 +2367,7 @@ class XGBoostHandler(BaseModelHandler):
             structure_bytes = baseline_size // 2
         size = int(math.ceil(bits * n / 8)) + k * 4 + structure_bytes
         metrics = self.evaluate(wm)
+        self._save_compressed("weight_sharing", wm)
         return CompressionResult(
             model_name=self.name, method="weight_sharing", variant=f"k={k}",
             n_params=n,
@@ -2333,6 +2425,7 @@ class XGBoostHandler(BaseModelHandler):
         structure_bytes = max(baseline_size - leaves.size * 4, baseline_size // 2)
         size = r * (n_trees + max_leaves) * 8 + structure_bytes
         metrics = self.evaluate(lrm)
+        self._save_compressed("low_rank", lrm)
         return CompressionResult(
             model_name=self.name, method="low_rank", variant=f"svd_energy={energy:.2f}",
             n_params=int(leaves.size),
@@ -2410,14 +2503,19 @@ def build_all_handlers(
     seq_splits: SeqSplits,
     tab_splits: TabularSplits,
     device: torch.device | str | None = None,
+    compressed_dir: Path | str | None = None,
 ) -> list[BaseModelHandler]:
-    """Удобный конструктор: возвращает список из 5 хэндлеров в фиксированном
-    порядке (LR → XGBoost → GRU → CNN → Transformer).
+    """Удобный конструктор: возвращает список из 7 хэндлеров в фиксированном
+    порядке (LR → XGBoost → GRU → CNN → Transformer → PINN → NBEATS).
 
     ``device``: устройство для seq-моделей (``"auto"``/``"cuda"``/``"cpu"``).
     Если не указано — автоматически CUDA при наличии, иначе CPU.  XGBoost
     также переключается на CUDA, если выбранный device — CUDA.  Linear
     Regression (sklearn) всегда работает на CPU.
+
+    ``compressed_dir``: куда сохраняются сжатые модели.  Если не указано —
+    кладутся рядом с ``cache_dir`` (``cache_dir.parent / "models_compression"``
+    если ``cache_dir`` называется ``models``, иначе ``cache_dir / "compressed"``).
     """
 
     if device is None:
@@ -2427,13 +2525,20 @@ def build_all_handlers(
 
     cache_dir = Path(cache_dir)
     return [
-        LinearRegressionHandler(cache_dir, tab_splits),
-        XGBoostHandler(cache_dir, tab_splits, device=device),
-        GRUHandler(cache_dir, seq_splits, device=device),
-        CNNHandler(cache_dir, seq_splits, device=device),
-        TransformerHandler(cache_dir, seq_splits, device=device),
-        PINNHandler(cache_dir, seq_splits, device=device),
-        NBEATSHandler(cache_dir, seq_splits, device=device),
+        LinearRegressionHandler(cache_dir, tab_splits,
+                                compressed_dir=compressed_dir),
+        XGBoostHandler(cache_dir, tab_splits, device=device,
+                       compressed_dir=compressed_dir),
+        GRUHandler(cache_dir, seq_splits, device=device,
+                   compressed_dir=compressed_dir),
+        CNNHandler(cache_dir, seq_splits, device=device,
+                   compressed_dir=compressed_dir),
+        TransformerHandler(cache_dir, seq_splits, device=device,
+                           compressed_dir=compressed_dir),
+        PINNHandler(cache_dir, seq_splits, device=device,
+                    compressed_dir=compressed_dir),
+        NBEATSHandler(cache_dir, seq_splits, device=device,
+                      compressed_dir=compressed_dir),
     ]
 
 

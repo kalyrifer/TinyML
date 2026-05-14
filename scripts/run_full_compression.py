@@ -49,9 +49,14 @@ from models.data_loader import (  # noqa: E402
 
 
 def main(quick: bool = False) -> None:
-    cache = REPO / "outputs/compression/models"
+    # Baseline-модели (после обучения в разделе 4) хранятся в
+    # ``outputs/models/<name>_baseline.<ext>``; сжатые версии каждого
+    # метода — в ``outputs/models_compression/<name>/<method>.<ext>``.
+    cache = REPO / "outputs" / "models"
     cache.mkdir(parents=True, exist_ok=True)
-    out_dir = REPO / "outputs/compression/comparison"
+    compressed_dir = REPO / "outputs" / "models_compression"
+    compressed_dir.mkdir(parents=True, exist_ok=True)
+    out_dir = REPO / "outputs" / "compression" / "comparison"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     print("[1/4] Загрузка данных…")
@@ -63,13 +68,13 @@ def main(quick: bool = False) -> None:
 
     print("[2/4] Инициализируем 7 хэндлеров…")
     handlers = [
-        LinearRegressionHandler(cache, tab),
-        XGBoostHandler(cache, tab),
-        GRUHandler(cache, splits),
-        CNNHandler(cache, splits),
-        TransformerHandler(cache, splits),
-        PINNHandler(cache, splits),
-        NBEATSHandler(cache, splits),
+        LinearRegressionHandler(cache, tab, compressed_dir=compressed_dir),
+        XGBoostHandler(cache, tab, compressed_dir=compressed_dir),
+        GRUHandler(cache, splits, compressed_dir=compressed_dir),
+        CNNHandler(cache, splits, compressed_dir=compressed_dir),
+        TransformerHandler(cache, splits, compressed_dir=compressed_dir),
+        PINNHandler(cache, splits, compressed_dir=compressed_dir),
+        NBEATSHandler(cache, splits, compressed_dir=compressed_dir),
     ]
 
     all_rows: list[dict] = []

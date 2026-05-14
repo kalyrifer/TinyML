@@ -299,7 +299,8 @@ from compression.multi_model import NBEATSHandler
 torch.manual_seed(42); np.random.seed(42)
 OUTPUT_DIR = REPO_ROOT / 'outputs' / 'nbeats'
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-CACHE = REPO_ROOT / 'outputs' / 'compression' / 'models'
+CACHE = REPO_ROOT / 'outputs' / 'models'
+COMPRESSED_DIR = REPO_ROOT / 'outputs' / 'models_compression'
 print('OUTPUT_DIR:', OUTPUT_DIR)"""),
         mk_md("## 1. Данные"),
         mk_code("""splits = prepare_seq_dataset(downsample_hz=2.0, target_hz=1.0)
@@ -308,7 +309,7 @@ print('val sequences  :', len(splits.val_seq.experiments))
 print('test sequences :', len(splits.test_seq.experiments))
 print('признаков (v3) :', splits.n_features)"""),
         mk_md("## 2. Архитектура N-BEATS-x"),
-        mk_code("""h = NBEATSHandler(CACHE, splits)
+        mk_code("""h = NBEATSHandler(CACHE, splits, compressed_dir=COMPRESSED_DIR)
 # принудительное обучение — для воспроизводимости из ноутбука можно убрать force_retrain
 t0 = time.time()
 model = h.prepare(force_retrain=False)
@@ -441,7 +442,8 @@ from models.data_loader import (
 
 OUTPUT_DIR = REPO_ROOT / 'outputs' / 'compression' / 'low_rank'
 OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-CACHE = REPO_ROOT / 'outputs' / 'compression' / 'models'
+CACHE = REPO_ROOT / 'outputs' / 'models'
+COMPRESSED_DIR = REPO_ROOT / 'outputs' / 'models_compression'
 torch.manual_seed(42); np.random.seed(42)
 print('OUTPUT_DIR:', OUTPUT_DIR)"""),
         mk_md("## 1. Данные"),
@@ -453,20 +455,20 @@ tab = prepare_tabular_dataset(trn, val, tst)
 print('train sequences:', len(splits.train_seq.experiments))"""),
         mk_md("## 2. Инициализация 7 хэндлеров"),
         mk_code("""handlers = [
-    LinearRegressionHandler(CACHE, tab),
-    XGBoostHandler(CACHE, tab),
-    GRUHandler(CACHE, splits),
-    CNNHandler(CACHE, splits),
-    TransformerHandler(CACHE, splits),
-    PINNHandler(CACHE, splits),
-    NBEATSHandler(CACHE, splits),
+    LinearRegressionHandler(CACHE, tab, compressed_dir=COMPRESSED_DIR),
+    XGBoostHandler(CACHE, tab, compressed_dir=COMPRESSED_DIR),
+    GRUHandler(CACHE, splits, compressed_dir=COMPRESSED_DIR),
+    CNNHandler(CACHE, splits, compressed_dir=COMPRESSED_DIR),
+    TransformerHandler(CACHE, splits, compressed_dir=COMPRESSED_DIR),
+    PINNHandler(CACHE, splits, compressed_dir=COMPRESSED_DIR),
+    NBEATSHandler(CACHE, splits, compressed_dir=COMPRESSED_DIR),
 ]
 for h in handlers:
     print(f'  {h.name:<20s} {h.label}')"""),
         mk_md("""## 3. Прогон SVD low-rank по всем 7 моделям
 
 Для каждой модели:
-1. `prepare()` — загружает (или обучает) baseline из кэша `outputs/compression/models/`.
+1. `prepare()` — загружает (или обучает) baseline из кэша `outputs/models/`.
 2. `compress_low_rank(energy=0.95, finetune_epochs=30)` — применяет SVD + fine-tune.
 3. Сохраняет CompressionResult в общий список.
 
