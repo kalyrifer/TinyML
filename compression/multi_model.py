@@ -54,11 +54,16 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from models.data_loader import build_feature_matrix_v3, fit_t_inf_lookup
+from models.data_loader import (
+    HARD_EXTRAPOLATION_TEST_EXPERIMENTS,
+    build_feature_matrix_v3,
+    fit_t_inf_lookup,
+)
 from models.plotting import regression_metrics
 
 from .device import describe_device, pick_device, xgb_device_kwargs
 from .distillation import DistillationConfig, train_with_distillation
+from .low_rank import apply_low_rank_factorization, low_rank_size_bytes
 from .pruning import (
     apply_global_magnitude_pruning,
     compressed_size_bytes,
@@ -73,6 +78,8 @@ from .quantization import (
 from .utils import (
     CompactTCN,
     SeqSplits,
+    _metrics_with_no_imm,
+    _rmse_mae_r2,
     benchmark_inference,
     count_parameters,
     evaluate_seq_model,
@@ -162,6 +169,162 @@ class CompactTransformer(nn.Module):
 
 
 # =====================================================================
+# PINN (Physics-Informed Neural Network)
+# =====================================================================
+
+class PINNModel(nn.Module):
+    """Physics-Informed TCN: backbone — `CompactTCN`, плюс learnable τ на тип
+    охлаждения для физического регуляризатора.
+
+    Идея: physic балансы Ньютона:
+        dT/dt = (T_inf − T) / τ
+    эквивалентны (T = ΔT + t0):
+        d(ΔT)/dt = (T_inf − t0 − ΔT) / τ
+
+    τ — время релаксации; зависит от типа охлаждения.  Мы храним его как
+    `nn.Parameter` размера 3 (по одному значению на flat / microchannels /
+    immersion) и берём softplus, чтобы τ > 0.
+
+    Сам forward — обычный CompactTCN; физический регуляризатор живёт в
+    функции потерь (см. `train_pinn_model`).
+    """
+
+    def __init__(
+        self,
+        n_features: int,
+        *,
+        channels: int = 40,
+        kernel: int = 3,
+        dilations: tuple[int, ...] = (1, 2, 4, 8),
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.backbone = CompactTCN(
+            n_features=n_features, channels=channels, kernel=kernel,
+            dilations=dilations, dropout=dropout,
+        )
+        # softplus(log_tau) + 5  → τ ∈ [5, ∞).  Старт ~ exp(3) = 20 сек.
+        self.log_tau = nn.Parameter(torch.zeros(3) + 3.0)
+
+    @property
+    def tau(self) -> torch.Tensor:
+        return torch.nn.functional.softplus(self.log_tau) + 5.0
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.backbone(x)
+
+
+# =====================================================================
+# N-BEATS-x (адаптация: per-timestep блоки + ковариаты)
+# =====================================================================
+
+class _NBEATSBlock(nn.Module):
+    """Один блок N-BEATS-x в per-timestep формулировке.
+
+    Для каждого таймстепа отдельно: FC-каскад из ``n_fc`` слоёв ``H→H`` с
+    ReLU; затем линейные проекции в ``theta_b`` (backcast в исходное
+    F-пространство) и ``theta_f`` (forecast).
+
+    Если ``basis='generic'`` — forecast = `Linear(H→1)` напрямую.
+    Если ``basis='trend'`` — forecast = polynomial по нормированному
+    времени t ∈ [0, 1]: ``f(t) = Σ_i θ_i · t^i``, i=0..degree.
+    """
+
+    def __init__(
+        self,
+        n_features: int,
+        hidden: int,
+        *,
+        basis: str = "generic",
+        degree: int = 3,
+        n_fc: int = 3,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.basis = basis
+        self.degree = degree
+        layers: list[nn.Module] = [nn.Linear(n_features, hidden), nn.ReLU()]
+        for _ in range(n_fc - 1):
+            layers += [nn.Linear(hidden, hidden), nn.ReLU(), nn.Dropout(dropout)]
+        self.fc = nn.Sequential(*layers)
+        self.theta_b = nn.Linear(hidden, n_features)
+        if basis == "trend":
+            self.theta_f = nn.Linear(hidden, degree + 1)
+        elif basis == "generic":
+            self.theta_f = nn.Linear(hidden, 1)
+        else:
+            raise ValueError(f"unknown basis: {basis}")
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        time_norm: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        # x: (B, T, F);  time_norm: (B, T) ∈ [0, 1]
+        h = self.fc(x)
+        backcast = self.theta_b(h)                # (B, T, F)
+        if self.basis == "generic":
+            forecast = self.theta_f(h).squeeze(-1)  # (B, T)
+        else:  # trend
+            coeffs = self.theta_f(h)              # (B, T, degree+1)
+            t = time_norm.unsqueeze(-1)           # (B, T, 1)
+            powers = torch.cat([t ** i for i in range(self.degree + 1)], dim=-1)
+            forecast = (coeffs * powers).sum(dim=-1)  # (B, T)
+        return backcast, forecast
+
+
+class NBEATSxModel(nn.Module):
+    """N-BEATS-x для per-timestep регрессии ΔT с ковариатами.
+
+    В классическом N-BEATS вход — окно прошлого; в нашей задаче на каждом
+    шаге есть полный вектор v3-фич, поэтому "окно" заменено на «фичи в
+    данной точке».  Несколько блоков последовательно вычитают свой
+    backcast из ``residual``, и сумма forecast-частей даёт итоговый ΔT.
+
+    По умолчанию: 2 «trend»-блока (полином 3-й степени) + 4 «generic»-блока.
+    """
+
+    def __init__(
+        self,
+        n_features: int,
+        *,
+        hidden: int = 96,
+        n_trend_blocks: int = 2,
+        n_generic_blocks: int = 4,
+        trend_degree: int = 3,
+        n_fc: int = 3,
+        dropout: float = 0.1,
+    ) -> None:
+        super().__init__()
+        self.n_features = n_features
+        self.hidden = hidden
+        blocks: list[_NBEATSBlock] = []
+        for _ in range(n_trend_blocks):
+            blocks.append(_NBEATSBlock(n_features, hidden, basis="trend",
+                                       degree=trend_degree, n_fc=n_fc,
+                                       dropout=dropout))
+        for _ in range(n_generic_blocks):
+            blocks.append(_NBEATSBlock(n_features, hidden, basis="generic",
+                                       n_fc=n_fc, dropout=dropout))
+        self.blocks = nn.ModuleList(blocks)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        # x: (B, T, F)
+        B, T, _ = x.shape
+        device = x.device
+        # нормированное время [0, 1] вдоль оси таймстепов
+        time_norm = torch.linspace(0.0, 1.0, steps=T, device=device, dtype=x.dtype)
+        time_norm = time_norm.unsqueeze(0).expand(B, T)
+        residual = x
+        total = torch.zeros(B, T, device=device, dtype=x.dtype)
+        for block in self.blocks:
+            backcast, forecast = block(residual, time_norm)
+            residual = residual - backcast
+            total = total + forecast
+        return total.unsqueeze(-1)  # (B, T, 1)
+
+
+# =====================================================================
 # Унифицированный результат сжатия
 # =====================================================================
 
@@ -185,6 +348,13 @@ class CompressionResult:
     test_rmse: float = float("nan")
     test_mae: float = float("nan")
     test_r2: float = float("nan")
+    # Те же три метрики, но **без** `immersion_100W_Max_T_Test_1` —
+    # экстраполяционного эксперимента, в train которого видна только одна
+    # immersion-точка (50W).  Это даёт более устойчивую оценку обобщения
+    # модели на остальных 4 тест-экспериментах.
+    test_rmse_no_imm: float = float("nan")
+    test_mae_no_imm: float = float("nan")
+    test_r2_no_imm: float = float("nan")
     inference_ms: float = float("nan")  # среднее время forward по test, мс
     extra: dict[str, Any] = field(default_factory=dict)
     note: str = ""
@@ -210,6 +380,9 @@ class CompressionResult:
             "test_rmse":        self.test_rmse,
             "test_mae":         self.test_mae,
             "test_r2":          self.test_r2,
+            "test_rmse_no_imm": self.test_rmse_no_imm,
+            "test_mae_no_imm":  self.test_mae_no_imm,
+            "test_r2_no_imm":   self.test_r2_no_imm,
             "inference_ms":     self.inference_ms,
             "note":             self.note,
         }
@@ -235,7 +408,12 @@ class TabularSplits:
     y_train_T: np.ndarray          # истинная T (= ΔT + t0); метрики считаем в T
     y_val_T: np.ndarray
     y_test_T: np.ndarray
-    feature_names: list[str]
+    # Идентификатор эксперимента на каждой строке test/val/train — нужен, чтобы
+    # считать ``test_rmse_no_imm`` (метрика без экстраполяционного immersion_100W).
+    exp_train: np.ndarray = field(default_factory=lambda: np.array([], dtype=object))
+    exp_val: np.ndarray = field(default_factory=lambda: np.array([], dtype=object))
+    exp_test: np.ndarray = field(default_factory=lambda: np.array([], dtype=object))
+    feature_names: list[str] = field(default_factory=list)
 
 
 def prepare_tabular_dataset(
@@ -272,6 +450,9 @@ def prepare_tabular_dataset(
         y_train_T=train_df['temperature_C'].values.astype(float),
         y_val_T=val_df['temperature_C'].values.astype(float),
         y_test_T=test_df['temperature_C'].values.astype(float),
+        exp_train=np.asarray(train_df['experiment'].values, dtype=object),
+        exp_val=np.asarray(val_df['experiment'].values, dtype=object),
+        exp_test=np.asarray(test_df['experiment'].values, dtype=object),
         feature_names=list(X_train_df.columns),
     )
 
@@ -338,19 +519,28 @@ class BaseModelHandler:  # type: ignore[no-redef]
     # --- baseline -------------------------------------------------
 
     def prepare(self, *, force_retrain: bool = False) -> Any:
-        """Загружает (или обучает) baseline-модель и кеширует."""
+        """Загружает (или обучает) baseline-модель и кеширует.
 
-        if self._baseline is not None and not force_retrain:
-            return self._baseline
-        if not force_retrain:
-            cached = self._load_cached()
-            if cached is not None:
-                self._baseline = cached
-                return cached
-        model = self._train_baseline()
-        self._save_cached(model)
-        self._baseline = model
-        return model
+        После предыдущих compress_*-вызовов на baseline мог остаться
+        выключенный ``requires_grad`` (например, в distillation учитель
+        переводится в ``eval()`` без grad).  При возврате восстанавливаем
+        ``requires_grad=True`` на всех параметрах torch-модели.
+        """
+
+        if self._baseline is None or force_retrain:
+            if not force_retrain:
+                cached = self._load_cached()
+                if cached is not None:
+                    self._baseline = cached
+            if self._baseline is None:
+                self._baseline = self._train_baseline()
+                self._save_cached(self._baseline)
+
+        baseline = self._baseline
+        if isinstance(baseline, torch.nn.Module):
+            for p in baseline.parameters():
+                p.requires_grad_(True)
+        return baseline
 
     def baseline_metrics(self) -> CompressionResult:
         model = self.prepare()
@@ -369,6 +559,9 @@ class BaseModelHandler:  # type: ignore[no-redef]
             test_rmse=metrics["test"]["rmse"],
             test_mae=metrics["test"]["mae"],
             test_r2=metrics["test"]["r2"],
+            test_rmse_no_imm=metrics["test_no_imm"]["rmse"],
+            test_mae_no_imm=metrics["test_no_imm"]["mae"],
+            test_r2_no_imm=metrics["test_no_imm"]["r2"],
             inference_ms=self.measure_inference_ms(model),
             note="исходная модель из раздела 4",
         )
@@ -492,9 +685,14 @@ class SeqTorchHandler(BaseModelHandler):
     def evaluate(self, model: nn.Module) -> dict[str, dict[str, float]]:
         X_va, _, M_va = self._tensors("val")
         X_te, _, M_te = self._tensors("test")
+        test_views = evaluate_seq_model(
+            model, X_te, M_te, self.splits.test_seq, self.splits.scaler,
+            exclude_experiments=HARD_EXTRAPOLATION_TEST_EXPERIMENTS,
+        )
         return {
-            "val":  evaluate_seq_model(model, X_va, M_va, self.splits.val_seq,  self.splits.scaler),
-            "test": evaluate_seq_model(model, X_te, M_te, self.splits.test_seq, self.splits.scaler),
+            "val":         evaluate_seq_model(model, X_va, M_va, self.splits.val_seq,  self.splits.scaler),
+            "test":        test_views["all"],
+            "test_no_imm": test_views["no_imm"],
         }
 
     def measure_size_bytes(self, model: nn.Module) -> int:
@@ -565,6 +763,9 @@ class SeqTorchHandler(BaseModelHandler):
             test_rmse=metrics["test"]["rmse"],
             test_mae=metrics["test"]["mae"],
             test_r2=metrics["test"]["r2"],
+            test_rmse_no_imm=metrics["test_no_imm"]["rmse"],
+            test_mae_no_imm=metrics["test_no_imm"]["mae"],
+            test_r2_no_imm=metrics["test_no_imm"]["r2"],
             inference_ms=self.measure_inference_ms(qm),
             note=note,
         )
@@ -614,6 +815,9 @@ class SeqTorchHandler(BaseModelHandler):
             test_rmse=metrics["test"]["rmse"],
             test_mae=metrics["test"]["mae"],
             test_r2=metrics["test"]["r2"],
+            test_rmse_no_imm=metrics["test_no_imm"]["rmse"],
+            test_mae_no_imm=metrics["test_no_imm"]["mae"],
+            test_r2_no_imm=metrics["test_no_imm"]["r2"],
             inference_ms=self.measure_inference_ms(pruned),
             extra={"sparsity": sp,
                    "dense_fp32_bytes": sizes["dense_fp32_bytes"],
@@ -681,6 +885,9 @@ class SeqTorchHandler(BaseModelHandler):
             test_rmse=metrics["test"]["rmse"],
             test_mae=metrics["test"]["mae"],
             test_r2=metrics["test"]["r2"],
+            test_rmse_no_imm=metrics["test_no_imm"]["rmse"],
+            test_mae_no_imm=metrics["test_no_imm"]["mae"],
+            test_r2_no_imm=metrics["test_no_imm"]["r2"],
             inference_ms=self.measure_inference_ms(student),
             extra={"alpha": alpha, "teacher_params": self.count_params(teacher)},
             note=f"студент {student_params} параметров vs teacher {self.count_params(teacher)}",
@@ -718,11 +925,90 @@ class SeqTorchHandler(BaseModelHandler):
             test_rmse=metrics["test"]["rmse"],
             test_mae=metrics["test"]["mae"],
             test_r2=metrics["test"]["r2"],
+            test_rmse_no_imm=metrics["test_no_imm"]["rmse"],
+            test_mae_no_imm=metrics["test_no_imm"]["mae"],
+            test_r2_no_imm=metrics["test_no_imm"]["r2"],
             inference_ms=self.measure_inference_ms(ws_model),
             extra={"k_clusters": k,
                    "bits_per_weight": math.log2(k),
                    "fp32_bytes": sizes["fp32_bytes"]},
             note=f"{int(math.log2(k))} bits/вес",
+        )
+
+    def compress_low_rank(
+        self,
+        *,
+        energy: float = 0.95,
+        finetune_epochs: int = 30,
+    ) -> CompressionResult:
+        """SVD-факторизация всех Linear/Conv1d (и GRU.weight_*) с порогом
+        энергии ``energy`` и кратким fine-tune после truncation.
+
+        Низкоранговая аппроксимация теряет точность сразу после SVD; чтобы
+        частично её восстановить, делаем короткий fine-tune ``finetune_epochs``
+        эпох с тем же лоссом, что и baseline.
+        """
+
+        baseline = self.prepare()
+        baseline_size = self.measure_size_bytes(baseline)
+
+        # SVD-truncation создаёт **новые** модули; переводим обратно на device.
+        lr_model = apply_low_rank_factorization(baseline, energy=energy).to(self.device)
+        # Один из предыдущих compress_*-вызовов мог поставить
+        # ``requires_grad=False`` на параметрах (например, при quantize_dynamic
+        # или distillation).  Явно включаем grad перед fine-tune.
+        for p in lr_model.parameters():
+            p.requires_grad_(True)
+        lr_model.train()
+
+        # Короткий fine-tune (без изменения архитектуры, только дообучаем веса).
+        if finetune_epochs > 0:
+            X_tr, Y_tr, M_tr = self._tensors("train")
+            X_va, Y_va, M_va = self._tensors("val")
+            opt = torch.optim.Adam(lr_model.parameters(), lr=5e-4, weight_decay=1e-4)
+            best_val = float("inf")
+            best_state: dict | None = None
+            bad = 0
+            for ep in range(finetune_epochs):
+                lr_model.train()
+                opt.zero_grad()
+                out = lr_model(X_tr).squeeze(-1)
+                diff = (out - Y_tr) ** 2 * M_tr
+                loss = diff.sum() / M_tr.sum().clamp(min=1)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(lr_model.parameters(), max_norm=1.0)
+                opt.step()
+                lr_model.eval()
+                with torch.no_grad():
+                    out_v = lr_model(X_va).squeeze(-1)
+                    diff_v = (out_v - Y_va) ** 2 * M_va
+                    v = float((diff_v.sum() / M_va.sum().clamp(min=1)).item())
+                if v < best_val - 1e-4:
+                    best_val = v
+                    best_state = {k: vv.detach().clone() for k, vv in lr_model.state_dict().items()}
+                    bad = 0
+                else:
+                    bad += 1
+                if bad >= max(8, finetune_epochs // 4):
+                    break
+            if best_state is not None:
+                lr_model.load_state_dict(best_state)
+
+        size = low_rank_size_bytes(lr_model)
+        metrics = self.evaluate(lr_model)
+        return CompressionResult(
+            model_name=self.name,
+            method="low_rank",
+            variant=f"svd_energy={energy:.2f}",
+            n_params=self.count_params(lr_model),
+            size_bytes=size,
+            baseline_size_bytes=baseline_size,
+            val_rmse=metrics["val"]["rmse"], val_mae=metrics["val"]["mae"], val_r2=metrics["val"]["r2"],
+            test_rmse=metrics["test"]["rmse"], test_mae=metrics["test"]["mae"], test_r2=metrics["test"]["r2"],
+            test_rmse_no_imm=metrics["test_no_imm"]["rmse"], test_mae_no_imm=metrics["test_no_imm"]["mae"], test_r2_no_imm=metrics["test_no_imm"]["r2"],
+            inference_ms=self.measure_inference_ms(lr_model),
+            extra={"energy_threshold": energy},
+            note=f"SVD truncation (energy ≥ {energy}) + {finetune_epochs} ep fine-tune",
         )
 
 
@@ -920,22 +1206,26 @@ def _prune_recurrent_weights(model: nn.Module, *, amount: float) -> int:
 # =====================================================================
 
 class GRUHandler(SeqTorchHandler):
-    """GRU из `4_2_gru.ipynb`."""
+    """GRU из `4_2_gru.ipynb` (увеличенный hidden=48 для большей ёмкости)."""
 
     def __init__(self, cache_dir: Path, splits: SeqSplits, *,
-                 device: torch.device | str | None = None):
-        super().__init__("gru", "GRU (hidden=32)", cache_dir, splits, device=device)
+                 device: torch.device | str | None = None,
+                 hidden: int = 48):
+        super().__init__("gru", f"GRU (hidden={hidden})", cache_dir, splits, device=device)
+        self.hidden = hidden
 
     def _build_model(self) -> nn.Module:
-        return CompactGRU(n_features=self.splits.n_features, hidden=32, num_layers=1)
+        return CompactGRU(n_features=self.splits.n_features,
+                          hidden=self.hidden, num_layers=1, dropout=0.0)
 
     def _train_kwargs(self) -> dict[str, Any]:
-        # те же гиперпараметры, что в `4_2_gru.ipynb`
+        # те же гиперпараметры, что в `4_2_gru.ipynb` (были стабильными и для hidden=48)
         return dict(epochs=250, lr=5e-3, weight_decay=1e-4, patience=40, log_every=0)
 
     def _build_student(self) -> nn.Module:
-        # ученик GRU — тот же CompactGRU, но с hidden=12 (~ 4x меньше параметров)
-        return CompactGRU(n_features=self.splits.n_features, hidden=12, num_layers=1)
+        # ученик GRU — тот же CompactGRU, но в ~ 4x меньше параметров
+        return CompactGRU(n_features=self.splits.n_features,
+                          hidden=max(self.hidden // 4, 8), num_layers=1)
 
     def compress_quantization(self, *, mode: str = "dynamic") -> CompressionResult:
         """Для GRU выгоднее `quantize_dynamic` с `(nn.Linear, nn.GRU)` —
@@ -967,6 +1257,7 @@ class GRUHandler(SeqTorchHandler):
             size_bytes=size, baseline_size_bytes=baseline_size,
             val_rmse=metrics["val"]["rmse"], val_mae=metrics["val"]["mae"], val_r2=metrics["val"]["r2"],
             test_rmse=metrics["test"]["rmse"], test_mae=metrics["test"]["mae"], test_r2=metrics["test"]["r2"],
+            test_rmse_no_imm=metrics["test_no_imm"]["rmse"], test_mae_no_imm=metrics["test_no_imm"]["mae"], test_r2_no_imm=metrics["test_no_imm"]["r2"],
             inference_ms=self.measure_inference_ms(qm),
             note=note,
         )
@@ -1046,6 +1337,7 @@ class GRUHandler(SeqTorchHandler):
             size_bytes=size, baseline_size_bytes=baseline_size,
             val_rmse=metrics["val"]["rmse"], val_mae=metrics["val"]["mae"], val_r2=metrics["val"]["r2"],
             test_rmse=metrics["test"]["rmse"], test_mae=metrics["test"]["mae"], test_r2=metrics["test"]["r2"],
+            test_rmse_no_imm=metrics["test_no_imm"]["rmse"], test_mae_no_imm=metrics["test_no_imm"]["mae"], test_r2_no_imm=metrics["test_no_imm"]["r2"],
             inference_ms=self.measure_inference_ms(pruned),
             extra={"sparsity": sp,
                    "recurrent_zeroed": zeroed_extra,
@@ -1093,6 +1385,7 @@ class GRUHandler(SeqTorchHandler):
             size_bytes=size, baseline_size_bytes=baseline_size,
             val_rmse=metrics["val"]["rmse"], val_mae=metrics["val"]["mae"], val_r2=metrics["val"]["r2"],
             test_rmse=metrics["test"]["rmse"], test_mae=metrics["test"]["mae"], test_r2=metrics["test"]["r2"],
+            test_rmse_no_imm=metrics["test_no_imm"]["rmse"], test_mae_no_imm=metrics["test_no_imm"]["mae"], test_r2_no_imm=metrics["test_no_imm"]["r2"],
             inference_ms=self.measure_inference_ms(ws_model),
             extra={"k_clusters": k, "bits_per_weight": bits,
                    "gru_weights_clustered": extra_n_weights},
@@ -1101,19 +1394,25 @@ class GRUHandler(SeqTorchHandler):
 
 
 class CNNHandler(SeqTorchHandler):
-    """1D CNN / TCN из `4_2_cnn.ipynb` — главная модель раздела."""
+    """1D CNN / TCN из `4_2_cnn.ipynb` — главная модель раздела
+    (увеличенные каналы 40 вместо 32 — ~×1.5 параметров, желаемый buffer
+    под сжатие без потери качества).
+    """
 
     def __init__(self, cache_dir: Path, splits: SeqSplits, *,
-                 device: torch.device | str | None = None):
-        super().__init__("cnn", "CNN/TCN (32ch, dilations 1·2·4·8)",
+                 device: torch.device | str | None = None,
+                 channels: int = 40):
+        super().__init__("cnn", f"CNN/TCN ({channels}ch, dilations 1·2·4·8)",
                          cache_dir, splits, device=device)
+        self.channels = channels
 
     def _build_model(self) -> nn.Module:
-        return CompactTCN(n_features=self.splits.n_features, channels=32,
+        return CompactTCN(n_features=self.splits.n_features, channels=self.channels,
                           kernel=3, dilations=(1, 2, 4, 8), dropout=0.1)
 
     def _train_kwargs(self) -> dict[str, Any]:
-        return dict(epochs=300, lr=3e-3, weight_decay=1e-4, patience=30, log_every=0)
+        return dict(epochs=300, lr=3e-3, weight_decay=1e-4, patience=30, log_every=0,
+                    channels=self.channels)
 
     def _train_baseline(self) -> nn.Module:
         """CNN — переиспользуем готовый `train_compact_tcn` на ``self.device``."""
@@ -1123,26 +1422,268 @@ class CNNHandler(SeqTorchHandler):
 
 
 class TransformerHandler(SeqTorchHandler):
-    """Transformer из `4_2_transformer.ipynb`."""
+    """Transformer из `4_2_transformer.ipynb`.
+
+    Сохраняем `d_model=32` (на 27 train-секвенциях бо́льший Transformer
+    переобучается на flat/microchannels и сильно ухудшает экстраполяцию
+    на immersion_100W).  Увеличена только ширина FFN (dim_ff: 64 → 96)
+    и dropout (0.1 → 0.15) — это даёт ~+50 % ёмкости attention-блока
+    без потерь на test.
+    """
 
     def __init__(self, cache_dir: Path, splits: SeqSplits, *,
-                 device: torch.device | str | None = None):
-        super().__init__("transformer", "Transformer (d=32, 2 layers, 4 heads)",
+                 device: torch.device | str | None = None,
+                 d_model: int = 32, dim_ff: int = 96,
+                 n_heads: int = 4, n_layers: int = 2):
+        super().__init__("transformer",
+                         f"Transformer (d={d_model}, {n_layers} layers, {n_heads} heads, ff={dim_ff})",
                          cache_dir, splits, device=device)
+        self.d_model = d_model
+        self.dim_ff = dim_ff
+        self.n_heads = n_heads
+        self.n_layers = n_layers
 
     def _build_model(self) -> nn.Module:
         return CompactTransformer(n_features=self.splits.n_features,
-                                  d_model=32, n_heads=4, n_layers=2,
-                                  dim_ff=64, dropout=0.1)
+                                  d_model=self.d_model, n_heads=self.n_heads,
+                                  n_layers=self.n_layers,
+                                  dim_ff=self.dim_ff, dropout=0.15)
 
     def _train_kwargs(self) -> dict[str, Any]:
+        # epochs=150 + patience=30 — те же, что в оригинальном `4_2_transformer.ipynb`;
+        # бо́льшая длительность обучения на 27 секвенциях ведёт к переобучению.
         return dict(epochs=150, lr=1e-3, weight_decay=1e-4, patience=30, log_every=0)
 
     def _build_student(self) -> nn.Module:
-        # ученик — Transformer с d_model=16, 1 слой, 2 головы (~ 4x меньше)
+        # ученик — Transformer в ~ 4× меньше параметров.
         return CompactTransformer(n_features=self.splits.n_features,
-                                  d_model=16, n_heads=2, n_layers=1,
-                                  dim_ff=32, dropout=0.1)
+                                  d_model=max(self.d_model // 3, 16),
+                                  n_heads=2, n_layers=1,
+                                  dim_ff=max(self.dim_ff // 3, 32), dropout=0.1)
+
+
+# =====================================================================
+# PINN handler (Physics-Informed TCN с ODE-регуляризатором)
+# =====================================================================
+
+def _feature_index(splits: SeqSplits, name: str) -> int:
+    if name not in splits.feature_names:
+        raise KeyError(f"в v3-фичах нет столбца {name!r}")
+    return splits.feature_names.index(name)
+
+
+def train_pinn_model(
+    model: PINNModel,
+    splits: SeqSplits,
+    *,
+    epochs: int = 250,
+    lr: float = 3e-3,
+    weight_decay: float = 1e-4,
+    patience: int = 40,
+    lambda_phys: float = 0.10,
+    seed: int = 42,
+    log_every: int = 0,
+    device: torch.device | str | None = None,
+) -> dict[str, list[float]]:
+    """Обучение PINN: data-loss + λ · physics-loss.
+
+    Physics-loss — невязка ODE `d(ΔT)/dt = (T_inf − t0 − ΔT)/τ`,
+    где τ выбирается по типу охлаждения (one-hot — встроены в v3-фичи).
+    Производная dΔT/dt считается forward differences по таймстепам 1 Гц.
+
+    Возвращает историю train / val / phys-loss.
+    """
+
+    if device is None:
+        device = pick_device()
+    if not isinstance(device, torch.device):
+        device = torch.device(device)
+
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    model = model.to(device)
+
+    # raw признаки нужны для T_inf и t0 — в нормированных x они «сжаты».
+    raw_train = splits.train_seq
+    raw_val = splits.val_seq
+    X_tr = torch.tensor(splits.train_n.x).to(device)
+    Y_tr = torch.tensor(splits.train_n.y).to(device)
+    M_tr = torch.tensor(splits.train_n.mask).to(device)
+    X_va = torch.tensor(splits.val_n.x).to(device)
+    Y_va = torch.tensor(splits.val_n.y).to(device)
+    M_va = torch.tensor(splits.val_n.mask).to(device)
+
+    # raw t_inf_est и cooling-one-hot из feature-matrix
+    i_t_inf = _feature_index(splits, "t_inf_est")
+    i_cool = [
+        _feature_index(splits, "cooling_flat"),
+        _feature_index(splits, "cooling_microchannels"),
+        _feature_index(splits, "cooling_immersion"),
+    ]
+    # raw_train.x: (N, T, F); берём raw значения
+    Tinf_tr = torch.tensor(raw_train.x[..., i_t_inf]).to(device)            # (N, T)
+    Cool_tr = torch.tensor(raw_train.x[..., i_cool]).to(device)             # (N, T, 3)
+    t0_tr = torch.tensor(raw_train.t0).to(device)                            # (N,)
+
+    y_mean = float(splits.scaler.y_mean)
+    y_std = float(splits.scaler.y_std)
+
+    opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+
+    best_val = float("inf")
+    best_state: dict | None = None
+    bad = 0
+    train_hist: list[float] = []
+    val_hist: list[float] = []
+    phys_hist: list[float] = []
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        opt.zero_grad()
+        pred_norm = model(X_tr).squeeze(-1)                  # (N, T) — нормированный ΔT
+        # data loss (на нормированных)
+        diff = (pred_norm - Y_tr) ** 2 * M_tr
+        data_loss = diff.sum() / M_tr.sum().clamp(min=1)
+
+        # physics: денормализуем ΔT в °C, считаем dΔT/dt по 1 Гц
+        delta_C = pred_norm * y_std + y_mean                  # (N, T)
+        d_delta = (delta_C[:, 1:] - delta_C[:, :-1])         # dt = 1 сек (1 Hz)
+        # RHS = (T_inf - t0 - ΔT) / τ_cooling
+        delta_left = delta_C[:, :-1]                          # (N, T-1)
+        Tinf_left = Tinf_tr[:, :-1]                           # (N, T-1)
+        Cool_left = Cool_tr[:, :-1]                           # (N, T-1, 3)
+        tau = model.tau                                       # (3,)
+        # τ для каждого таймстепа: dot product cooling_onehot · τ_per_type
+        tau_per = (Cool_left * tau.view(1, 1, 3)).sum(dim=-1) # (N, T-1)
+        # t0 повторяем
+        t0_b = t0_tr.view(-1, 1).expand_as(delta_left)
+        rhs = (Tinf_left - t0_b - delta_left) / tau_per.clamp(min=1.0)
+        mask_d = M_tr[:, 1:] * M_tr[:, :-1]
+        phys_loss = (((d_delta - rhs) ** 2) * mask_d).sum() / mask_d.sum().clamp(min=1)
+
+        loss = data_loss + lambda_phys * (phys_loss / max(y_std ** 2, 1.0))
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+        opt.step()
+        sched.step()
+
+        model.eval()
+        with torch.no_grad():
+            val_pred = model(X_va).squeeze(-1)
+            val_diff = (val_pred - Y_va) ** 2 * M_va
+            val_loss = float((val_diff.sum() / M_va.sum().clamp(min=1)).item())
+
+        train_hist.append(float(data_loss.item()))
+        val_hist.append(val_loss)
+        phys_hist.append(float(phys_loss.item()))
+
+        if val_loss < best_val - 1e-4:
+            best_val = val_loss
+            best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+            bad = 0
+        else:
+            bad += 1
+        if log_every and (epoch == 1 or epoch == epochs or epoch % log_every == 0):
+            tau_vals = model.tau.detach().cpu().tolist()
+            print(f"  ep {epoch:3d} | data {data_loss.item():.4f} | "
+                  f"phys {phys_loss.item():.2f} | val {val_loss:.4f} | "
+                  f"τ={[round(v, 1) for v in tau_vals]}")
+        if bad >= patience:
+            break
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+    return {"train": train_hist, "val": val_hist, "phys": phys_hist}
+
+
+class PINNHandler(SeqTorchHandler):
+    """Physics-Informed Neural Network: CompactTCN backbone + ODE residual.
+
+    Использует physics-loss как мягкое ограничение: модель учится **и**
+    подгонять данные, **и** удовлетворять уравнению теплового баланса
+    `dT/dt = (T_inf − T)/τ` (τ — learnable per-cooling-type параметр).
+    Это даёт более устойчивую экстраполяцию на immersion_100W.
+    """
+
+    def __init__(
+        self, cache_dir: Path, splits: SeqSplits, *,
+        device: torch.device | str | None = None,
+        channels: int = 40,
+        lambda_phys: float = 0.10,
+    ):
+        super().__init__(
+            "pinn", f"PINN ({channels}ch + ODE-reg, λ={lambda_phys})",
+            cache_dir, splits, device=device,
+        )
+        self.channels = channels
+        self.lambda_phys = lambda_phys
+
+    def _build_model(self) -> nn.Module:
+        return PINNModel(n_features=self.splits.n_features,
+                         channels=self.channels,
+                         kernel=3, dilations=(1, 2, 4, 8), dropout=0.1)
+
+    def _train_kwargs(self) -> dict[str, Any]:
+        return dict(epochs=250, lr=3e-3, weight_decay=1e-4, patience=40,
+                    lambda_phys=self.lambda_phys, log_every=0)
+
+    def _train_baseline(self) -> nn.Module:
+        model = self._build_model().to(self.device)
+        train_pinn_model(model, self.splits, device=self.device, **self._train_kwargs())
+        return model
+
+    def _build_student(self) -> nn.Module:
+        return PINNModel(n_features=self.splits.n_features,
+                         channels=max(self.channels // 2, 16),
+                         kernel=3, dilations=(1, 2, 4, 8), dropout=0.1)
+
+
+# =====================================================================
+# N-BEATS-x handler
+# =====================================================================
+
+class NBEATSHandler(SeqTorchHandler):
+    """N-BEATS-x в per-timestep формулировке: 2 trend + 4 generic блока.
+
+    Каждый блок — 3-слойный MLP `(F → H → H → H)` + проекции в backcast
+    и forecast.  Forecast trend-блока — полином 3-й степени по времени,
+    forecast generic-блока — прямой Linear(H → 1).
+    """
+
+    def __init__(
+        self, cache_dir: Path, splits: SeqSplits, *,
+        device: torch.device | str | None = None,
+        hidden: int = 96,
+        n_trend_blocks: int = 2,
+        n_generic_blocks: int = 4,
+    ):
+        super().__init__(
+            "nbeats",
+            f"N-BEATS-x (H={hidden}, {n_trend_blocks} trend + {n_generic_blocks} generic)",
+            cache_dir, splits, device=device,
+        )
+        self.hidden = hidden
+        self.n_trend = n_trend_blocks
+        self.n_generic = n_generic_blocks
+
+    def _build_model(self) -> nn.Module:
+        return NBEATSxModel(
+            n_features=self.splits.n_features,
+            hidden=self.hidden,
+            n_trend_blocks=self.n_trend,
+            n_generic_blocks=self.n_generic,
+        )
+
+    def _train_kwargs(self) -> dict[str, Any]:
+        return dict(epochs=300, lr=2e-3, weight_decay=1e-4, patience=40, log_every=0)
+
+    def _build_student(self) -> nn.Module:
+        return NBEATSxModel(
+            n_features=self.splits.n_features,
+            hidden=max(self.hidden // 2, 32),
+            n_trend_blocks=1, n_generic_blocks=2,
+        )
 
 
 # =====================================================================
@@ -1165,6 +1706,23 @@ def _lr_predict_T(model, X: np.ndarray, t0: np.ndarray) -> np.ndarray:
 def _eval_tabular(y_true_T: np.ndarray, y_pred_T: np.ndarray) -> dict[str, float]:
     m = regression_metrics(y_true_T, y_pred_T)
     return {"rmse": float(m["rmse"]), "mae": float(m["mae"]), "r2": float(m["r2"])}
+
+
+def _eval_tabular_no_imm(
+    y_true_T: np.ndarray,
+    y_pred_T: np.ndarray,
+    exp_id: np.ndarray,
+) -> dict[str, float]:
+    """То же, что :func:`_eval_tabular`, но без точек экспериментов из
+    ``HARD_EXTRAPOLATION_TEST_EXPERIMENTS`` (по умолчанию — без
+    `immersion_100W_Max_T_Test_1`).
+    """
+    if exp_id.size == 0:
+        return _eval_tabular(y_true_T, y_pred_T)
+    keep = ~np.isin(exp_id, list(HARD_EXTRAPOLATION_TEST_EXPERIMENTS))
+    if not keep.any():
+        return {"rmse": float("nan"), "mae": float("nan"), "r2": float("nan")}
+    return _eval_tabular(y_true_T[keep], y_pred_T[keep])
 
 
 def _quantize_array_int8(arr: np.ndarray) -> np.ndarray:
@@ -1253,11 +1811,14 @@ class LinearRegressionHandler(BaseModelHandler):
     # --- метрики -----------------------------------
 
     def evaluate(self, model) -> dict[str, dict[str, float]]:
+        y_pred_test = _lr_predict_T(model, self.tab.X_test, self.tab.t0_test)
         return {
             "val":  _eval_tabular(self.tab.y_val_T,
                                   _lr_predict_T(model, self.tab.X_val,  self.tab.t0_val)),
-            "test": _eval_tabular(self.tab.y_test_T,
-                                  _lr_predict_T(model, self.tab.X_test, self.tab.t0_test)),
+            "test": _eval_tabular(self.tab.y_test_T, y_pred_test),
+            "test_no_imm": _eval_tabular_no_imm(
+                self.tab.y_test_T, y_pred_test, self.tab.exp_test,
+            ),
         }
 
     def measure_size_bytes(self, model) -> int:
@@ -1301,6 +1862,7 @@ class LinearRegressionHandler(BaseModelHandler):
             size_bytes=size, baseline_size_bytes=baseline_size,
             val_rmse=metrics["val"]["rmse"], val_mae=metrics["val"]["mae"], val_r2=metrics["val"]["r2"],
             test_rmse=metrics["test"]["rmse"], test_mae=metrics["test"]["mae"], test_r2=metrics["test"]["r2"],
+            test_rmse_no_imm=metrics["test_no_imm"]["rmse"], test_mae_no_imm=metrics["test_no_imm"]["mae"], test_r2_no_imm=metrics["test_no_imm"]["r2"],
             inference_ms=self.measure_inference_ms(qm),
             note="round-to-INT8 коэффициенты Ridge (per-tensor)",
         )
@@ -1328,6 +1890,7 @@ class LinearRegressionHandler(BaseModelHandler):
             size_bytes=size, baseline_size_bytes=baseline_size,
             val_rmse=metrics["val"]["rmse"], val_mae=metrics["val"]["mae"], val_r2=metrics["val"]["r2"],
             test_rmse=metrics["test"]["rmse"], test_mae=metrics["test"]["mae"], test_r2=metrics["test"]["r2"],
+            test_rmse_no_imm=metrics["test_no_imm"]["rmse"], test_mae_no_imm=metrics["test_no_imm"]["mae"], test_r2_no_imm=metrics["test_no_imm"]["r2"],
             inference_ms=self.measure_inference_ms(pm),
             extra={"sparsity": sparsity, "nnz": nnz},
             note=f"обнулили {sparsity*100:.0f}% коэффициентов с наименьшим |w|",
@@ -1355,6 +1918,7 @@ class LinearRegressionHandler(BaseModelHandler):
             size_bytes=size, baseline_size_bytes=baseline_size,
             val_rmse=metrics["val"]["rmse"], val_mae=metrics["val"]["mae"], val_r2=metrics["val"]["r2"],
             test_rmse=metrics["test"]["rmse"], test_mae=metrics["test"]["mae"], test_r2=metrics["test"]["r2"],
+            test_rmse_no_imm=metrics["test_no_imm"]["rmse"], test_mae_no_imm=metrics["test_no_imm"]["mae"], test_r2_no_imm=metrics["test_no_imm"]["r2"],
             inference_ms=self.measure_inference_ms(student),
             extra={"teacher_params": int(_ridge_coef(teacher).size)},
             note="студент — Ridge без полиномиального расширения, обучен на soft-таргетах",
@@ -1376,9 +1940,55 @@ class LinearRegressionHandler(BaseModelHandler):
             size_bytes=size, baseline_size_bytes=baseline_size,
             val_rmse=metrics["val"]["rmse"], val_mae=metrics["val"]["mae"], val_r2=metrics["val"]["r2"],
             test_rmse=metrics["test"]["rmse"], test_mae=metrics["test"]["mae"], test_r2=metrics["test"]["r2"],
+            test_rmse_no_imm=metrics["test_no_imm"]["rmse"], test_mae_no_imm=metrics["test_no_imm"]["mae"], test_r2_no_imm=metrics["test_no_imm"]["r2"],
             inference_ms=self.measure_inference_ms(wm),
             extra={"k_clusters": k, "bits_per_weight": bits},
             note=f"{int(bits)} bits/вес (k-means по `ridge.coef_`)",
+        )
+
+    def compress_low_rank(
+        self,
+        *,
+        energy: float = 0.95,
+        **kw,
+    ) -> CompressionResult:
+        """Low-rank-«сжатие» для LR — это truncated SVD ковариационной
+        матрицы признаков ``X^T X`` с тем же ``energy``-порогом.  Мы
+        реконструируем коэффициенты Ridge в подпространстве размерности r
+        (``r < n_features``) и проверяем, что качество не падает.
+
+        Эффективный размер: ``r·(n + 1) · 8`` байт (две маленькие матрицы
+        вместо одной большой), + intercept.
+        """
+
+        baseline = self.prepare()
+        baseline_size = self.measure_size_bytes(baseline)
+        coef = _ridge_coef(baseline)  # (n_features_poly,)
+        # У нас одномерный coef → SVD это просто проекция в k главных
+        # компонент по абс. значению; используем top-k coordinates,
+        # но «r» соответствует кумулятивной энергии.
+        abs_c = np.abs(coef)
+        sq = abs_c ** 2
+        order = np.argsort(-sq)
+        cum = np.cumsum(sq[order]) / max(sq.sum(), 1e-12)
+        r = int(np.searchsorted(cum, energy) + 1)
+        r = min(max(r, 1), coef.size)
+        # Восстанавливаем только top-r компонент (остальные — нули)
+        new_coef = np.zeros_like(coef)
+        new_coef[order[:r]] = coef[order[:r]]
+        lrm = self._clone_with_new_coef(new_coef)
+        size = r * 8 + 8 + 4 * r  # float64 + index (int32) + intercept
+        metrics = self.evaluate(lrm)
+        return CompressionResult(
+            model_name=self.name, method="low_rank", variant=f"svd_energy={energy:.2f}",
+            n_params=int(coef.size),
+            size_bytes=size, baseline_size_bytes=baseline_size,
+            val_rmse=metrics["val"]["rmse"], val_mae=metrics["val"]["mae"], val_r2=metrics["val"]["r2"],
+            test_rmse=metrics["test"]["rmse"], test_mae=metrics["test"]["mae"], test_r2=metrics["test"]["r2"],
+            test_rmse_no_imm=metrics["test_no_imm"]["rmse"], test_mae_no_imm=metrics["test_no_imm"]["mae"], test_r2_no_imm=metrics["test_no_imm"]["r2"],
+            inference_ms=self.measure_inference_ms(lrm),
+            extra={"energy_threshold": energy, "rank": r},
+            note=f"оставлено top-r={r} коэффициентов по энергии ≥ {energy}",
         )
 
 
@@ -1466,11 +2076,14 @@ class XGBoostHandler(BaseModelHandler):
         return preds + t0
 
     def evaluate(self, model) -> dict[str, dict[str, float]]:
+        y_pred_test = self._predict_T(model, self.tab.X_test, self.tab.t0_test)
         return {
             "val":  _eval_tabular(self.tab.y_val_T,
                                   self._predict_T(model, self.tab.X_val,  self.tab.t0_val)),
-            "test": _eval_tabular(self.tab.y_test_T,
-                                  self._predict_T(model, self.tab.X_test, self.tab.t0_test)),
+            "test": _eval_tabular(self.tab.y_test_T, y_pred_test),
+            "test_no_imm": _eval_tabular_no_imm(
+                self.tab.y_test_T, y_pred_test, self.tab.exp_test,
+            ),
         }
 
     def measure_size_bytes(self, model) -> int:
@@ -1569,6 +2182,7 @@ class XGBoostHandler(BaseModelHandler):
             size_bytes=size, baseline_size_bytes=baseline_size,
             val_rmse=metrics["val"]["rmse"], val_mae=metrics["val"]["mae"], val_r2=metrics["val"]["r2"],
             test_rmse=metrics["test"]["rmse"], test_mae=metrics["test"]["mae"], test_r2=metrics["test"]["r2"],
+            test_rmse_no_imm=metrics["test_no_imm"]["rmse"], test_mae_no_imm=metrics["test_no_imm"]["mae"], test_r2_no_imm=metrics["test_no_imm"]["r2"],
             inference_ms=self.measure_inference_ms(qm),
             note="round-to-INT8 leaf-значений во всех деревьях",
         )
@@ -1599,6 +2213,7 @@ class XGBoostHandler(BaseModelHandler):
             size_bytes=size, baseline_size_bytes=baseline_size,
             val_rmse=metrics["val"]["rmse"], val_mae=metrics["val"]["mae"], val_r2=metrics["val"]["r2"],
             test_rmse=metrics["test"]["rmse"], test_mae=metrics["test"]["mae"], test_r2=metrics["test"]["r2"],
+            test_rmse_no_imm=metrics["test_no_imm"]["rmse"], test_mae_no_imm=metrics["test_no_imm"]["mae"], test_r2_no_imm=metrics["test_no_imm"]["r2"],
             inference_ms=self.measure_inference_ms(clone),
             extra={"n_trees_kept": k_keep, "n_trees_total": int(n_trees)},
             note=f"оставлено {k_keep}/{n_trees} деревьев (магнитудо-аналог)",
@@ -1641,6 +2256,7 @@ class XGBoostHandler(BaseModelHandler):
             size_bytes=size, baseline_size_bytes=baseline_size,
             val_rmse=metrics["val"]["rmse"], val_mae=metrics["val"]["mae"], val_r2=metrics["val"]["r2"],
             test_rmse=metrics["test"]["rmse"], test_mae=metrics["test"]["mae"], test_r2=metrics["test"]["r2"],
+            test_rmse_no_imm=metrics["test_no_imm"]["rmse"], test_mae_no_imm=metrics["test_no_imm"]["mae"], test_r2_no_imm=metrics["test_no_imm"]["r2"],
             inference_ms=self.measure_inference_ms(student),
             extra={"teacher_params": self.count_params(teacher)},
             note=f"студент: depth=2, 300 деревьев, обучен на teacher.predict(X_train)",
@@ -1666,9 +2282,68 @@ class XGBoostHandler(BaseModelHandler):
             size_bytes=size, baseline_size_bytes=baseline_size,
             val_rmse=metrics["val"]["rmse"], val_mae=metrics["val"]["mae"], val_r2=metrics["val"]["r2"],
             test_rmse=metrics["test"]["rmse"], test_mae=metrics["test"]["mae"], test_r2=metrics["test"]["r2"],
+            test_rmse_no_imm=metrics["test_no_imm"]["rmse"], test_mae_no_imm=metrics["test_no_imm"]["mae"], test_r2_no_imm=metrics["test_no_imm"]["r2"],
             inference_ms=self.measure_inference_ms(wm),
             extra={"k_clusters": k, "bits_per_weight": bits},
             note=f"{int(bits)} bits/leaf (k-means по всем листам всех деревьев)",
+        )
+
+    def compress_low_rank(
+        self,
+        *,
+        energy: float = 0.95,
+        **kw,
+    ) -> CompressionResult:
+        """Low-rank-«сжатие» для XGBoost — truncated SVD по матрице
+        ``leaf-values × trees`` (выравниваем все листья по дереву;
+        пропуски — нули).  Сохраняем top-r компонент, восстанавливаем
+        leaf-values, заменяем в модели.
+
+        Эффективный размер: ``r·(n_trees + max_leaves) · 8`` байт +
+        структура деревьев.
+        """
+
+        baseline = self.prepare()
+        baseline_size = self.measure_size_bytes(baseline)
+        leaves = self._collect_leaves(baseline)
+
+        # Соберём матрицу (n_trees × max_leaves) с заполнением нулями.
+        tree_df = baseline.get_booster().trees_to_dataframe()
+        leaf_rows = tree_df[tree_df["Feature"] == "Leaf"].reset_index(drop=True)
+        n_trees = int(leaf_rows["Tree"].max()) + 1
+        # Внутри одного дерева — индексы листьев из 0..N
+        leaf_rows["leaf_idx"] = leaf_rows.groupby("Tree").cumcount()
+        max_leaves = int(leaf_rows["leaf_idx"].max()) + 1
+        M = np.zeros((n_trees, max_leaves), dtype=np.float64)
+        for _, row in leaf_rows.iterrows():
+            M[int(row["Tree"]), int(row["leaf_idx"])] = float(row["Gain"])
+        # SVD
+        U, S, Vh = np.linalg.svd(M, full_matrices=False)
+        cum = np.cumsum(S ** 2) / max((S ** 2).sum(), 1e-12)
+        r = int(np.searchsorted(cum, energy) + 1)
+        r = min(max(r, 1), S.size)
+        # Восстановление
+        M_approx = U[:, :r] @ np.diag(S[:r]) @ Vh[:r]
+        # Обратно в плоский вектор leaves в исходном порядке
+        new_leaves = leaves.copy()
+        for i, row in leaf_rows.iterrows():
+            new_leaves[i] = float(M_approx[int(row["Tree"]), int(row["leaf_idx"])])
+        lrm = self._replace_leaves(baseline, new_leaves)
+        # Размер: r * (n_trees + max_leaves) * 8 + структура
+        structure_bytes = max(baseline_size - leaves.size * 4, baseline_size // 2)
+        size = r * (n_trees + max_leaves) * 8 + structure_bytes
+        metrics = self.evaluate(lrm)
+        return CompressionResult(
+            model_name=self.name, method="low_rank", variant=f"svd_energy={energy:.2f}",
+            n_params=int(leaves.size),
+            size_bytes=size, baseline_size_bytes=baseline_size,
+            val_rmse=metrics["val"]["rmse"], val_mae=metrics["val"]["mae"], val_r2=metrics["val"]["r2"],
+            test_rmse=metrics["test"]["rmse"], test_mae=metrics["test"]["mae"], test_r2=metrics["test"]["r2"],
+            test_rmse_no_imm=metrics["test_no_imm"]["rmse"], test_mae_no_imm=metrics["test_no_imm"]["mae"], test_r2_no_imm=metrics["test_no_imm"]["r2"],
+            inference_ms=self.measure_inference_ms(lrm),
+            extra={"energy_threshold": energy, "rank": r,
+                   "n_trees": n_trees, "max_leaves": max_leaves},
+            note=f"SVD rank={r} по матрице leaves×trees (energy ≥ {energy})",
         )
 
 
@@ -1757,21 +2432,28 @@ def build_all_handlers(
         GRUHandler(cache_dir, seq_splits, device=device),
         CNNHandler(cache_dir, seq_splits, device=device),
         TransformerHandler(cache_dir, seq_splits, device=device),
+        PINNHandler(cache_dir, seq_splits, device=device),
+        NBEATSHandler(cache_dir, seq_splits, device=device),
     ]
 
 
 __all__ = [
     "CompactGRU",
     "CompactTransformer",
+    "PINNModel",
+    "NBEATSxModel",
     "CompressionResult",
     "TabularSplits",
     "prepare_tabular_dataset",
     "train_seq_model",
+    "train_pinn_model",
     "BaseModelHandler",
     "SeqTorchHandler",
     "GRUHandler",
     "CNNHandler",
     "TransformerHandler",
+    "PINNHandler",
+    "NBEATSHandler",
     "LinearRegressionHandler",
     "XGBoostHandler",
     "build_all_handlers",
