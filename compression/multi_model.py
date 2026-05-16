@@ -195,18 +195,12 @@ class PINNModel(nn.Module):
     эквивалентны (T = ΔT + t0):
         d(ΔT)/dt = (T_inf − t0 − ΔT) / τ
 
-    Параметризация τ (выбирается через ``tau_mode``):
-      * ``"per_cooling"`` (старое поведение, default) — `nn.Parameter`
-        размера 3 (по одному значению на flat / microchannels / immersion),
-        ``τ = softplus(log_tau) + 5``.
-      * ``"mlp"`` — τ зависит от мощности и обдува: маленький MLP
-        ``(power_W, fan_pct, cooling_onehot) → log_mult``, итог
-        ``τ = (softplus(log_tau_base) + 5) · exp(log_mult)``.  Физически
-        это даёт разную скорость релаксации при 30 W и 100 W даже внутри
-        одного типа охлаждения, что точнее отражает поведение установки.
+    τ — время релаксации; зависит от типа охлаждения.  Мы храним его как
+    `nn.Parameter` размера 3 (по одному значению на flat / microchannels /
+    immersion) и берём softplus, чтобы τ > 0.
 
-    Сам forward — обычный CompactTCN; физический регуляризатор и логика
-    τ-MLP живут в функции потерь (см. `train_pinn_model`).
+    Сам forward — обычный CompactTCN; физический регуляризатор живёт в
+    функции потерь (см. `train_pinn_model`).
     """
 
     def __init__(
@@ -217,59 +211,18 @@ class PINNModel(nn.Module):
         kernel: int = 3,
         dilations: tuple[int, ...] = (1, 2, 4, 8),
         dropout: float = 0.1,
-        norm: str = "batch",
-        tau_mode: str = "per_cooling",
-        tau_mlp_hidden: int = 8,
     ) -> None:
         super().__init__()
         self.backbone = CompactTCN(
             n_features=n_features, channels=channels, kernel=kernel,
-            dilations=dilations, dropout=dropout, norm=norm,
+            dilations=dilations, dropout=dropout,
         )
         # softplus(log_tau) + 5  → τ ∈ [5, ∞).  Старт ~ exp(3) = 20 сек.
         self.log_tau = nn.Parameter(torch.zeros(3) + 3.0)
-        self.tau_mode = tau_mode
-        if tau_mode == "mlp":
-            # Вход MLP: power_W (нормирован /100), fan_pct (нормирован /100),
-            # cooling_onehot (3 канала) = 5 признаков. Выход — мультипликатор
-            # в log-пространстве, чтобы итоговая τ всегда > 0.
-            self.tau_mlp = nn.Sequential(
-                nn.Linear(5, tau_mlp_hidden), nn.Tanh(),
-                nn.Linear(tau_mlp_hidden, 1),
-            )
-            # старт от нуля → mult ≈ 1, т.е. та же τ, что в per-cooling.
-            with torch.no_grad():
-                self.tau_mlp[-1].weight.zero_()
-                self.tau_mlp[-1].bias.zero_()
-        elif tau_mode != "per_cooling":
-            raise ValueError(
-                f"unknown tau_mode {tau_mode!r}; ожидается 'per_cooling' или 'mlp'"
-            )
 
     @property
     def tau(self) -> torch.Tensor:
         return torch.nn.functional.softplus(self.log_tau) + 5.0
-
-    def tau_dynamic(self, power_W: torch.Tensor, fan_pct: torch.Tensor,
-                    cool_onehot: torch.Tensor) -> torch.Tensor:
-        """τ как функция (power, fan, cooling) на каждом таймстепе.
-
-        ``power_W``: (N, T); ``fan_pct``: (N, T); ``cool_onehot``: (N, T, 3).
-        Возвращает (N, T) — τ в секундах.
-        """
-        tau_base = (cool_onehot * self.tau.view(1, 1, 3)).sum(dim=-1)
-        if self.tau_mode != "mlp":
-            return tau_base
-        feats = torch.cat([
-            (power_W / 100.0).unsqueeze(-1),
-            (fan_pct / 100.0).unsqueeze(-1),
-            cool_onehot,
-        ], dim=-1)
-        log_mult = self.tau_mlp(feats).squeeze(-1)
-        # ограничиваем множитель [exp(-2), exp(2)] ≈ [0.14, 7.4], чтобы
-        # MLP не утаскивал τ в физически нереальные значения.
-        log_mult = torch.clamp(log_mult, -2.0, 2.0)
-        return tau_base * torch.exp(log_mult)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.backbone(x)
@@ -1772,31 +1725,15 @@ def train_pinn_model(
     weight_decay: float = 1e-4,
     patience: int = 40,
     lambda_phys: float = 0.10,
-    lambda_phys_start: float | None = None,
-    lambda_phys_end: float | None = None,
-    lambda_boundary: float = 0.0,
     seed: int = 42,
     log_every: int = 0,
     device: torch.device | str | None = None,
 ) -> dict[str, list[float]]:
-    """Обучение PINN: data-loss + λ · physics-loss + λ_b · boundary-loss.
+    """Обучение PINN: data-loss + λ · physics-loss.
 
     Physics-loss — невязка ODE `d(ΔT)/dt = (T_inf − t0 − ΔT)/τ`,
     где τ выбирается по типу охлаждения (one-hot — встроены в v3-фичи).
-    Если ``model.tau_mode == "mlp"`` — используется τ(power, fan, cooling) MLP,
-    что даёт разную скорость релаксации при разных мощностях.
     Производная dΔT/dt считается forward differences по таймстепам 1 Гц.
-
-    Boundary-loss (при ``lambda_boundary > 0``) — мягкое ограничение ``ΔT(t=0) ≈ 0``:
-    физически на первом таймстепе температура равна t0, без этого сеть
-    может выдавать ненулевое решение в t=0 (проблема первой секунды в flat_*30W).
-
-    λ-schedule (при заданных ``lambda_phys_start`` и ``lambda_phys_end``) — cosine
-    интерполяция от ``start`` в эпохе 1 до ``end`` в эпохе ``epochs``.
-    Полезно начать с высокого лямбды (~ 0.5..1) для жёсткого «вжимания» в
-    физику, потом плавно ослабить до ~ 0.1, чтобы модель доучила детали
-    (± шумы, хвосты).  Если оба равны ``None`` — лямбда постоянна и равна
-    ``lambda_phys`` (поведение по умолчанию, backward-compatible).
 
     Возвращает историю train / val / phys-loss.
     """
@@ -1820,20 +1757,16 @@ def train_pinn_model(
     Y_va = torch.tensor(splits.val_n.y).to(device)
     M_va = torch.tensor(splits.val_n.mask).to(device)
 
-    # raw t_inf_est, power_W, fan_pct и cooling-one-hot из feature-matrix
+    # raw t_inf_est и cooling-one-hot из feature-matrix
     i_t_inf = _feature_index(splits, "t_inf_est")
     i_cool = [
         _feature_index(splits, "cooling_flat"),
         _feature_index(splits, "cooling_microchannels"),
         _feature_index(splits, "cooling_immersion"),
     ]
-    i_power = _feature_index(splits, "power_W")
-    i_fan = _feature_index(splits, "fan_pct")
     # raw_train.x: (N, T, F); берём raw значения
     Tinf_tr = torch.tensor(raw_train.x[..., i_t_inf]).to(device)            # (N, T)
     Cool_tr = torch.tensor(raw_train.x[..., i_cool]).to(device)             # (N, T, 3)
-    Power_tr = torch.tensor(raw_train.x[..., i_power]).to(device)           # (N, T)
-    Fan_tr = torch.tensor(raw_train.x[..., i_fan]).to(device)               # (N, T)
     t0_tr = torch.tensor(raw_train.t0).to(device)                            # (N,)
 
     y_mean = float(splits.scaler.y_mean)
@@ -1841,21 +1774,6 @@ def train_pinn_model(
 
     opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
-
-    # Подготовим расписание λ: cosine от start до end.  Если оба None —
-    # используем постоянную ``lambda_phys`` (backward-compatible).
-    use_schedule = (lambda_phys_start is not None) and (lambda_phys_end is not None)
-    lam_start = float(lambda_phys_start) if use_schedule else float(lambda_phys)
-    lam_end = float(lambda_phys_end) if use_schedule else float(lambda_phys)
-
-    def _lambda_at(epoch_idx: int) -> float:
-        if not use_schedule:
-            return lam_start
-        if epochs <= 1:
-            return lam_end
-        t = (epoch_idx - 1) / max(epochs - 1, 1)
-        # cosine interpolation: start → end
-        return lam_end + 0.5 * (lam_start - lam_end) * (1.0 + math.cos(math.pi * t))
 
     best_val = float("inf")
     best_state: dict | None = None
@@ -1879,37 +1797,16 @@ def train_pinn_model(
         delta_left = delta_C[:, :-1]                          # (N, T-1)
         Tinf_left = Tinf_tr[:, :-1]                           # (N, T-1)
         Cool_left = Cool_tr[:, :-1]                           # (N, T-1, 3)
-        # τ для каждого таймстепа: per-cooling или τ(power, fan, cooling) MLP.
-        if getattr(model, "tau_mode", "per_cooling") == "mlp":
-            tau_per = model.tau_dynamic(
-                Power_tr[:, :-1], Fan_tr[:, :-1], Cool_left,
-            )                                                 # (N, T-1)
-        else:
-            tau = model.tau                                   # (3,)
-            tau_per = (Cool_left * tau.view(1, 1, 3)).sum(dim=-1)
+        tau = model.tau                                       # (3,)
+        # τ для каждого таймстепа: dot product cooling_onehot · τ_per_type
+        tau_per = (Cool_left * tau.view(1, 1, 3)).sum(dim=-1) # (N, T-1)
         # t0 повторяем
         t0_b = t0_tr.view(-1, 1).expand_as(delta_left)
         rhs = (Tinf_left - t0_b - delta_left) / tau_per.clamp(min=1.0)
         mask_d = M_tr[:, 1:] * M_tr[:, :-1]
         phys_loss = (((d_delta - rhs) ** 2) * mask_d).sum() / mask_d.sum().clamp(min=1)
 
-        # boundary loss: в t=0 измеряемая температура == t0, т.е. ΔT(t=0) = 0.
-        # По нормировке: целевое значение ``-y_mean / y_std`` (не обязательно 0
-        # в normalized-пространстве).  M_tr[:, 0] = 1 для всех N (все секвенции
-        # валидны на первом таймстепе).
-        if lambda_boundary > 0:
-            target_t0 = (0.0 - y_mean) / max(y_std, 1e-6)
-            boundary_diff = (pred_norm[:, 0] - target_t0) ** 2 * M_tr[:, 0]
-            boundary_loss = boundary_diff.sum() / M_tr[:, 0].sum().clamp(min=1)
-        else:
-            boundary_loss = torch.tensor(0.0, device=device)
-
-        lam_cur = _lambda_at(epoch)
-        loss = (
-            data_loss
-            + lam_cur * (phys_loss / max(y_std ** 2, 1.0))
-            + float(lambda_boundary) * boundary_loss
-        )
+        loss = data_loss + lambda_phys * (phys_loss / max(y_std ** 2, 1.0))
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         opt.step()
@@ -1935,7 +1832,7 @@ def train_pinn_model(
             tau_vals = model.tau.detach().cpu().tolist()
             print(f"  ep {epoch:3d} | data {data_loss.item():.4f} | "
                   f"phys {phys_loss.item():.2f} | val {val_loss:.4f} | "
-                  f"λ={lam_cur:.3f} | τ={[round(v, 1) for v in tau_vals]}")
+                  f"τ={[round(v, 1) for v in tau_vals]}")
         if bad >= patience:
             break
 
@@ -1951,64 +1848,30 @@ class PINNHandler(SeqTorchHandler):
     подгонять данные, **и** удовлетворять уравнению теплового баланса
     `dT/dt = (T_inf − T)/τ` (τ — learnable per-cooling-type параметр).
     Это даёт более устойчивую экстраполяцию на immersion_100W.
-
-    Новые опции (все backward-compatible, по умолчанию «как было»):
-      * ``tau_mode="mlp"`` — τ зависит от power и fan, см. :class:`PINNModel`.
-      * ``lambda_phys_start/end`` — cosine-расписание λ от start к end.
-        Рекомендуется start=0.5, end=0.05.
-      * ``lambda_boundary`` — вес для условия ΔT(t=0)=0.  Рекомендуется 0.5–1.0
-        при выбросах в t=0 на flat_*30W.
-      * ``norm="layer"`` — GroupNorm вместо BatchNorm в backbone.
-      * ``dilations`` — расширенные (1,2,4,8,16) по умолчанию для бо́льшего
-        receptive field.
     """
 
     def __init__(
         self, cache_dir: Path, splits: SeqSplits, *,
         device: torch.device | str | None = None,
         channels: int = 40,
-        dilations: tuple[int, ...] = (1, 2, 4, 8, 16),
-        norm: str = "layer",
-        tau_mode: str = "per_cooling",
         lambda_phys: float = 0.10,
-        lambda_phys_start: float | None = None,
-        lambda_phys_end: float | None = None,
-        lambda_boundary: float = 0.0,
         compressed_dir: Path | str | None = None,
     ):
-        if lambda_phys_start is not None and lambda_phys_end is not None:
-            lam_label = f"λ={lambda_phys_start:.2g}→{lambda_phys_end:.2g}"
-        else:
-            lam_label = f"λ={lambda_phys:.2g}"
         super().__init__(
-            "pinn",
-            f"PINN ({channels}ch + ODE-reg, {lam_label}, tau={tau_mode}, norm={norm})",
+            "pinn", f"PINN ({channels}ch + ODE-reg, λ={lambda_phys})",
             cache_dir, splits, device=device, compressed_dir=compressed_dir,
         )
         self.channels = channels
-        self.dilations = tuple(dilations)
-        self.norm = norm
-        self.tau_mode = tau_mode
         self.lambda_phys = lambda_phys
-        self.lambda_phys_start = lambda_phys_start
-        self.lambda_phys_end = lambda_phys_end
-        self.lambda_boundary = lambda_boundary
 
     def _build_model(self) -> nn.Module:
         return PINNModel(n_features=self.splits.n_features,
                          channels=self.channels,
-                         kernel=3, dilations=self.dilations, dropout=0.1,
-                         norm=self.norm, tau_mode=self.tau_mode)
+                         kernel=3, dilations=(1, 2, 4, 8), dropout=0.1)
 
     def _train_kwargs(self) -> dict[str, Any]:
-        return dict(
-            epochs=250, lr=3e-3, weight_decay=1e-4, patience=40,
-            lambda_phys=self.lambda_phys,
-            lambda_phys_start=self.lambda_phys_start,
-            lambda_phys_end=self.lambda_phys_end,
-            lambda_boundary=self.lambda_boundary,
-            log_every=0,
-        )
+        return dict(epochs=250, lr=3e-3, weight_decay=1e-4, patience=40,
+                    lambda_phys=self.lambda_phys, log_every=0)
 
     def _train_baseline(self) -> nn.Module:
         model = self._build_model().to(self.device)
@@ -2018,8 +1881,7 @@ class PINNHandler(SeqTorchHandler):
     def _build_student(self) -> nn.Module:
         return PINNModel(n_features=self.splits.n_features,
                          channels=max(self.channels // 2, 16),
-                         kernel=3, dilations=self.dilations, dropout=0.1,
-                         norm=self.norm, tau_mode=self.tau_mode)
+                         kernel=3, dilations=(1, 2, 4, 8), dropout=0.1)
 
 
 # =====================================================================
