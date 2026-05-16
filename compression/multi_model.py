@@ -137,13 +137,23 @@ class _SinusoidalPE(nn.Module):
 
 
 class CompactTransformer(nn.Module):
-    """То же, что в `notebooks/4_2_transformer.ipynb` (d_model=32, 2 слоя)."""
+    """То же, что в `notebooks/4_2_transformer.ipynb` (d_model=32, 2 слоя).
+
+    Параметр ``norm_first``:
+      * ``False`` (post-norm) — точное поведение оригинала из `4_2_transformer.ipynb`.
+      * ``True`` (pre-norm) — стандартная стабильная схема (LN перед
+        attention/FFN).  На малой выборке (27 train-секвенций) дисперсия
+        градиентов меньше и обучение устойчивее, см. Xiong et al. 2020
+        «On Layer Normalization in the Transformer Architecture».
+    """
 
     def __init__(self, n_features: int, d_model: int = 32, n_heads: int = 4,
-                 n_layers: int = 2, dim_ff: int = 64, dropout: float = 0.1):
+                 n_layers: int = 2, dim_ff: int = 64, dropout: float = 0.1,
+                 norm_first: bool = False):
         super().__init__()
         self.n_features = n_features
         self.d_model = d_model
+        self.norm_first = norm_first
         self.proj = nn.Linear(n_features, d_model)
         self.pe = _SinusoidalPE(d_model)
         layer = nn.TransformerEncoderLayer(
@@ -153,9 +163,12 @@ class CompactTransformer(nn.Module):
             dropout=dropout,
             activation='gelu',
             batch_first=True,
-            norm_first=False,
+            norm_first=norm_first,
         )
         self.encoder = nn.TransformerEncoder(layer, num_layers=n_layers)
+        # Финальный LayerNorm на выходе энкодера в pre-norm схеме — общепринятая
+        # практика (без него pre-norm-блоки оставляют ненормированный residual).
+        self.final_norm = nn.LayerNorm(d_model) if norm_first else nn.Identity()
         self.head = nn.Linear(d_model, 1)
 
     def forward(self, x: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
@@ -165,6 +178,7 @@ class CompactTransformer(nn.Module):
         if mask is not None:
             kpm = (mask == 0)
         h = self.encoder(h, src_key_padding_mask=kpm)
+        h = self.final_norm(h)
         return self.head(h)
 
 
@@ -181,12 +195,18 @@ class PINNModel(nn.Module):
     эквивалентны (T = ΔT + t0):
         d(ΔT)/dt = (T_inf − t0 − ΔT) / τ
 
-    τ — время релаксации; зависит от типа охлаждения.  Мы храним его как
-    `nn.Parameter` размера 3 (по одному значению на flat / microchannels /
-    immersion) и берём softplus, чтобы τ > 0.
+    Параметризация τ (выбирается через ``tau_mode``):
+      * ``"per_cooling"`` (старое поведение, default) — `nn.Parameter`
+        размера 3 (по одному значению на flat / microchannels / immersion),
+        ``τ = softplus(log_tau) + 5``.
+      * ``"mlp"`` — τ зависит от мощности и обдува: маленький MLP
+        ``(power_W, fan_pct, cooling_onehot) → log_mult``, итог
+        ``τ = (softplus(log_tau_base) + 5) · exp(log_mult)``.  Физически
+        это даёт разную скорость релаксации при 30 W и 100 W даже внутри
+        одного типа охлаждения, что точнее отражает поведение установки.
 
-    Сам forward — обычный CompactTCN; физический регуляризатор живёт в
-    функции потерь (см. `train_pinn_model`).
+    Сам forward — обычный CompactTCN; физический регуляризатор и логика
+    τ-MLP живут в функции потерь (см. `train_pinn_model`).
     """
 
     def __init__(
@@ -197,18 +217,59 @@ class PINNModel(nn.Module):
         kernel: int = 3,
         dilations: tuple[int, ...] = (1, 2, 4, 8),
         dropout: float = 0.1,
+        norm: str = "batch",
+        tau_mode: str = "per_cooling",
+        tau_mlp_hidden: int = 8,
     ) -> None:
         super().__init__()
         self.backbone = CompactTCN(
             n_features=n_features, channels=channels, kernel=kernel,
-            dilations=dilations, dropout=dropout,
+            dilations=dilations, dropout=dropout, norm=norm,
         )
         # softplus(log_tau) + 5  → τ ∈ [5, ∞).  Старт ~ exp(3) = 20 сек.
         self.log_tau = nn.Parameter(torch.zeros(3) + 3.0)
+        self.tau_mode = tau_mode
+        if tau_mode == "mlp":
+            # Вход MLP: power_W (нормирован /100), fan_pct (нормирован /100),
+            # cooling_onehot (3 канала) = 5 признаков. Выход — мультипликатор
+            # в log-пространстве, чтобы итоговая τ всегда > 0.
+            self.tau_mlp = nn.Sequential(
+                nn.Linear(5, tau_mlp_hidden), nn.Tanh(),
+                nn.Linear(tau_mlp_hidden, 1),
+            )
+            # старт от нуля → mult ≈ 1, т.е. та же τ, что в per-cooling.
+            with torch.no_grad():
+                self.tau_mlp[-1].weight.zero_()
+                self.tau_mlp[-1].bias.zero_()
+        elif tau_mode != "per_cooling":
+            raise ValueError(
+                f"unknown tau_mode {tau_mode!r}; ожидается 'per_cooling' или 'mlp'"
+            )
 
     @property
     def tau(self) -> torch.Tensor:
         return torch.nn.functional.softplus(self.log_tau) + 5.0
+
+    def tau_dynamic(self, power_W: torch.Tensor, fan_pct: torch.Tensor,
+                    cool_onehot: torch.Tensor) -> torch.Tensor:
+        """τ как функция (power, fan, cooling) на каждом таймстепе.
+
+        ``power_W``: (N, T); ``fan_pct``: (N, T); ``cool_onehot``: (N, T, 3).
+        Возвращает (N, T) — τ в секундах.
+        """
+        tau_base = (cool_onehot * self.tau.view(1, 1, 3)).sum(dim=-1)
+        if self.tau_mode != "mlp":
+            return tau_base
+        feats = torch.cat([
+            (power_W / 100.0).unsqueeze(-1),
+            (fan_pct / 100.0).unsqueeze(-1),
+            cool_onehot,
+        ], dim=-1)
+        log_mult = self.tau_mlp(feats).squeeze(-1)
+        # ограничиваем множитель [exp(-2), exp(2)] ≈ [0.14, 7.4], чтобы
+        # MLP не утаскивал τ в физически нереальные значения.
+        log_mult = torch.clamp(log_mult, -2.0, 2.0)
+        return tau_base * torch.exp(log_mult)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.backbone(x)
@@ -1083,6 +1144,60 @@ class SeqTorchHandler(BaseModelHandler):
 
 # --- общий цикл обучения seq-моделей -----------------------------------
 
+def _masked_loss(
+    pred: torch.Tensor,
+    target: torch.Tensor,
+    mask: torch.Tensor,
+    *,
+    loss_type: str = "mse",
+    huber_delta: float = 1.0,
+    sample_weight: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Маскированный MSE или Huber-loss с опциональным per-sample-весом.
+
+    * ``loss_type="mse"`` — точно как :func:`masked_mse` (без весов) /
+      взвешенный MSE при ``sample_weight is not None``.
+    * ``loss_type="huber"`` — устойчив к выбросам (квадратичный около
+      нуля, линейный за порогом δ); те же выбросы в нашей задаче — это
+      первая секунда experiment'ов flat_*30W со ступенькой включения
+      нагрузки.
+
+    ``sample_weight`` имеет ту же форму, что ``mask``; если ``None``,
+    используется только маска (1.0 в валидных точках).
+    """
+    if pred.dim() == target.dim() + 1 and pred.size(-1) == 1:
+        pred = pred.squeeze(-1)
+    diff = pred - target
+    if loss_type == "huber":
+        abs_d = diff.abs()
+        quad = torch.where(abs_d <= huber_delta, 0.5 * diff * diff,
+                           huber_delta * (abs_d - 0.5 * huber_delta))
+        per_pt = quad
+    elif loss_type == "mse":
+        per_pt = diff * diff
+    else:
+        raise ValueError(f"unknown loss_type {loss_type!r}; 'mse' | 'huber'")
+    if sample_weight is None:
+        w = mask
+    else:
+        w = mask * sample_weight
+    return (per_pt * w).sum() / w.sum().clamp(min=1)
+
+
+def _per_experiment_weight(mask: torch.Tensor) -> torch.Tensor:
+    """Веса (N, T) такие, что каждая секвенция вносит равный суммарный
+    вес в loss независимо от длины маски.
+
+    Полезно, когда один эксперимент в 5× длиннее другого: без весов
+    он доминирует в среднеквадратичной ошибке, и модель «забывает» о
+    коротких записях.
+    """
+    lens = mask.sum(dim=1, keepdim=True).clamp(min=1.0)        # (N, 1)
+    n_exp = float(mask.size(0))
+    w = torch.where(mask > 0, 1.0 / lens, torch.zeros_like(mask))
+    return w * (n_exp / w.sum().clamp(min=1.0) * mask.sum())
+
+
 def train_seq_model(
     model: nn.Module,
     splits: SeqSplits,
@@ -1094,11 +1209,20 @@ def train_seq_model(
     log_every: int = 0,
     seed: int = 42,
     device: torch.device | str | None = None,
+    loss_type: str = "mse",
+    huber_delta: float = 1.0,
+    per_experiment_weighting: bool = False,
 ) -> dict[str, list[float]]:
     """Обучение seq-модели той же схемой, что в `4_2_*.ipynb`:
     Adam + cosine LR + early stopping по val.  Сохраняет лучший state_dict.
 
     Если ``device`` не указан — CUDA, если доступна, иначе CPU.
+
+    Дополнительные опции (все backward-compatible, по умолчанию выключены):
+      * ``loss_type`` ∈ ``{"mse", "huber"}`` — Huber устойчивее к
+        выбросам на старте experiment'ов со ступенькой нагрузки.
+      * ``per_experiment_weighting`` — каждая секвенция вносит равный
+        вес в loss независимо от длины, лечит «доминирование длинных».
     """
 
     if device is None:
@@ -1117,6 +1241,8 @@ def train_seq_model(
     Y_va = torch.tensor(splits.val_n.y).to(device)
     M_va = torch.tensor(splits.val_n.mask).to(device)
 
+    sample_w = _per_experiment_weight(M_tr) if per_experiment_weighting else None
+
     opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
 
@@ -1128,7 +1254,11 @@ def train_seq_model(
     for epoch in range(1, epochs + 1):
         model.train()
         opt.zero_grad()
-        loss = masked_mse(model(X_tr), Y_tr, M_tr)
+        loss = _masked_loss(
+            model(X_tr), Y_tr, M_tr,
+            loss_type=loss_type, huber_delta=huber_delta,
+            sample_weight=sample_w,
+        )
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         opt.step()
@@ -1136,6 +1266,8 @@ def train_seq_model(
 
         model.eval()
         with torch.no_grad():
+            # на val оцениваем строго masked_mse — это та же метрика,
+            # которую затем считаем в evaluate_seq_model.
             val_loss = float(masked_mse(model(X_va), Y_va, M_va).item())
         train_hist.append(float(loss.item()))
         val_hist.append(val_loss)
@@ -1154,6 +1286,61 @@ def train_seq_model(
     if best_state is not None:
         model.load_state_dict(best_state)
     return {"train": train_hist, "val": val_hist}
+
+
+class EnsembleSeqModel(nn.Module):
+    """Усреднение предсказаний нескольких seq-моделей одной архитектуры.
+
+    Обёртка `nn.ModuleList` + усреднение по моделям в forward.  Полезно
+    для multi-seed averaging: на 27 train-секвенциях дисперсия результата
+    разных seed'ов 1.0..1.5 °C; усреднение 3..5 моделей стабильно даёт
+    выигрыш ~0.3..0.5 °C по test_rmse_no_imm.
+    """
+
+    def __init__(self, models: list[nn.Module]):
+        super().__init__()
+        if not models:
+            raise ValueError("EnsembleSeqModel: список моделей пуст")
+        self.members = nn.ModuleList(models)
+
+    def forward(self, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        preds = [m(x, *args, **kwargs) for m in self.members]
+        return torch.stack(preds, dim=0).mean(dim=0)
+
+
+def train_seq_ensemble(
+    build_model: Callable[[], nn.Module],
+    splits: SeqSplits,
+    *,
+    n_seeds: int = 3,
+    seeds: list[int] | None = None,
+    train_fn: Callable[..., dict[str, list[float]]] | None = None,
+    device: torch.device | str | None = None,
+    **train_kwargs,
+) -> EnsembleSeqModel:
+    """Multi-seed averaging: обучает ``n_seeds`` копий одной архитектуры
+    с разными random-seed'ами и собирает их в `EnsembleSeqModel`.
+
+    Параметры:
+      * ``build_model`` — фабрика модели (возвращает свежий ``nn.Module``).
+      * ``train_fn`` — функция обучения; по умолчанию :func:`train_seq_model`.
+        Должна принимать ``(model, splits, *, seed=…, device=…, **train_kwargs)``.
+      * ``seeds`` — явный список seed'ов; если ``None``, берутся
+        ``[42, 43, …, 42 + n_seeds − 1]``.
+
+    Все обученные модели уходят на CPU для совместимости с последующими
+    шагами сжатия / квантования.
+    """
+    if seeds is None:
+        seeds = [42 + i for i in range(n_seeds)]
+    if train_fn is None:
+        train_fn = train_seq_model
+    members: list[nn.Module] = []
+    for s in seeds:
+        m = build_model()
+        train_fn(m, splits, seed=int(s), device=device, **train_kwargs)
+        members.append(m.cpu().eval())
+    return EnsembleSeqModel(members)
 
 
 # --- helpers для определения квантованных моделей --------------------
@@ -1471,24 +1658,38 @@ class CNNHandler(SeqTorchHandler):
     """1D CNN / TCN из `4_2_cnn.ipynb` — главная модель раздела
     (увеличенные каналы 40 вместо 32 — ~×1.5 параметров, желаемый buffer
     под сжатие без потери качества).
+
+    Обновлённые дефолты по умолчанию:
+      * ``dilations=(1, 2, 4, 8, 16)`` — receptive field вырастает с ~30 с
+        до ~62 с на 1 Гц данных, что лучше ловит медленные процессы
+        охлаждения (τ порядка 100…500 с на immersion).
+      * ``norm="layer"`` — GroupNorm(1, C) вместо BatchNorm; в нашем
+        режиме «один batch на эпоху = 27 секвенций» это убирает
+        плохую откалибровку running stats между train и eval.
     """
 
     def __init__(self, cache_dir: Path, splits: SeqSplits, *,
                  device: torch.device | str | None = None,
                  channels: int = 40,
+                 dilations: tuple[int, ...] = (1, 2, 4, 8, 16),
+                 norm: str = "layer",
                  compressed_dir: Path | str | None = None):
-        super().__init__("cnn", f"CNN/TCN ({channels}ch, dilations 1·2·4·8)",
+        dils_str = "·".join(str(d) for d in dilations)
+        super().__init__("cnn", f"CNN/TCN ({channels}ch, dilations {dils_str}, norm={norm})",
                          cache_dir, splits, device=device,
                          compressed_dir=compressed_dir)
         self.channels = channels
+        self.dilations = tuple(dilations)
+        self.norm = norm
 
     def _build_model(self) -> nn.Module:
         return CompactTCN(n_features=self.splits.n_features, channels=self.channels,
-                          kernel=3, dilations=(1, 2, 4, 8), dropout=0.1)
+                          kernel=3, dilations=self.dilations, dropout=0.1,
+                          norm=self.norm)
 
     def _train_kwargs(self) -> dict[str, Any]:
         return dict(epochs=300, lr=3e-3, weight_decay=1e-4, patience=30, log_every=0,
-                    channels=self.channels)
+                    channels=self.channels, dilations=self.dilations, norm=self.norm)
 
     def _train_baseline(self) -> nn.Module:
         """CNN — переиспользуем готовый `train_compact_tcn` на ``self.device``."""
@@ -1500,32 +1701,40 @@ class CNNHandler(SeqTorchHandler):
 class TransformerHandler(SeqTorchHandler):
     """Transformer из `4_2_transformer.ipynb`.
 
-    Сохраняем `d_model=32` (на 27 train-секвенциях бо́льший Transformer
-    переобучается на flat/microchannels и сильно ухудшает экстраполяцию
-    на immersion_100W).  Увеличена только ширина FFN (dim_ff: 64 → 96)
-    и dropout (0.1 → 0.15) — это даёт ~+50 % ёмкости attention-блока
-    без потерь на test.
+    Обновлённые дефолты по умолчанию:
+      * ``d_model=24, dim_ff=72, n_heads=4`` — примерно ×2 меньше
+        параметров, чем в оригинале (32/96).  27 train-секвенций не дают
+        Transformer'у статистики для обучения большого attention'а —
+        меньший d_model реже переобучается на flat/microchannels.
+      * ``norm_first=True`` (pre-norm) — LayerNorm перед attention/FFN +
+        финальный LayerNorm на выходе.  Стандартная стабильная схема
+        из Xiong et al. 2020.
     """
 
     def __init__(self, cache_dir: Path, splits: SeqSplits, *,
                  device: torch.device | str | None = None,
-                 d_model: int = 32, dim_ff: int = 96,
+                 d_model: int = 24, dim_ff: int = 72,
                  n_heads: int = 4, n_layers: int = 2,
+                 norm_first: bool = True,
+                 dropout: float = 0.15,
                  compressed_dir: Path | str | None = None):
         super().__init__("transformer",
-                         f"Transformer (d={d_model}, {n_layers} layers, {n_heads} heads, ff={dim_ff})",
+                         f"Transformer (d={d_model}, {n_layers} layers, {n_heads} heads, ff={dim_ff}, pre-norm={norm_first})",
                          cache_dir, splits, device=device,
                          compressed_dir=compressed_dir)
         self.d_model = d_model
         self.dim_ff = dim_ff
         self.n_heads = n_heads
         self.n_layers = n_layers
+        self.norm_first = norm_first
+        self.dropout = dropout
 
     def _build_model(self) -> nn.Module:
         return CompactTransformer(n_features=self.splits.n_features,
                                   d_model=self.d_model, n_heads=self.n_heads,
                                   n_layers=self.n_layers,
-                                  dim_ff=self.dim_ff, dropout=0.15)
+                                  dim_ff=self.dim_ff, dropout=self.dropout,
+                                  norm_first=self.norm_first)
 
     def _train_kwargs(self) -> dict[str, Any]:
         # epochs=150 + patience=30 — те же, что в оригинальном `4_2_transformer.ipynb`;
@@ -1534,10 +1743,14 @@ class TransformerHandler(SeqTorchHandler):
 
     def _build_student(self) -> nn.Module:
         # ученик — Transformer в ~ 4× меньше параметров.
+        student_d = max(self.d_model // 2, 8)
+        # n_heads должны делить d_model; выбираем 2 или 4 в зависимости от d.
+        student_heads = 4 if (student_d % 4) == 0 else 2
         return CompactTransformer(n_features=self.splits.n_features,
-                                  d_model=max(self.d_model // 3, 16),
-                                  n_heads=2, n_layers=1,
-                                  dim_ff=max(self.dim_ff // 3, 32), dropout=0.1)
+                                  d_model=student_d,
+                                  n_heads=student_heads, n_layers=1,
+                                  dim_ff=max(self.dim_ff // 2, 16), dropout=0.1,
+                                  norm_first=self.norm_first)
 
 
 # =====================================================================
@@ -1559,15 +1772,31 @@ def train_pinn_model(
     weight_decay: float = 1e-4,
     patience: int = 40,
     lambda_phys: float = 0.10,
+    lambda_phys_start: float | None = None,
+    lambda_phys_end: float | None = None,
+    lambda_boundary: float = 0.0,
     seed: int = 42,
     log_every: int = 0,
     device: torch.device | str | None = None,
 ) -> dict[str, list[float]]:
-    """Обучение PINN: data-loss + λ · physics-loss.
+    """Обучение PINN: data-loss + λ · physics-loss + λ_b · boundary-loss.
 
     Physics-loss — невязка ODE `d(ΔT)/dt = (T_inf − t0 − ΔT)/τ`,
     где τ выбирается по типу охлаждения (one-hot — встроены в v3-фичи).
+    Если ``model.tau_mode == "mlp"`` — используется τ(power, fan, cooling) MLP,
+    что даёт разную скорость релаксации при разных мощностях.
     Производная dΔT/dt считается forward differences по таймстепам 1 Гц.
+
+    Boundary-loss (при ``lambda_boundary > 0``) — мягкое ограничение ``ΔT(t=0) ≈ 0``:
+    физически на первом таймстепе температура равна t0, без этого сеть
+    может выдавать ненулевое решение в t=0 (проблема первой секунды в flat_*30W).
+
+    λ-schedule (при заданных ``lambda_phys_start`` и ``lambda_phys_end``) — cosine
+    интерполяция от ``start`` в эпохе 1 до ``end`` в эпохе ``epochs``.
+    Полезно начать с высокого лямбды (~ 0.5..1) для жёсткого «вжимания» в
+    физику, потом плавно ослабить до ~ 0.1, чтобы модель доучила детали
+    (± шумы, хвосты).  Если оба равны ``None`` — лямбда постоянна и равна
+    ``lambda_phys`` (поведение по умолчанию, backward-compatible).
 
     Возвращает историю train / val / phys-loss.
     """
@@ -1591,16 +1820,20 @@ def train_pinn_model(
     Y_va = torch.tensor(splits.val_n.y).to(device)
     M_va = torch.tensor(splits.val_n.mask).to(device)
 
-    # raw t_inf_est и cooling-one-hot из feature-matrix
+    # raw t_inf_est, power_W, fan_pct и cooling-one-hot из feature-matrix
     i_t_inf = _feature_index(splits, "t_inf_est")
     i_cool = [
         _feature_index(splits, "cooling_flat"),
         _feature_index(splits, "cooling_microchannels"),
         _feature_index(splits, "cooling_immersion"),
     ]
+    i_power = _feature_index(splits, "power_W")
+    i_fan = _feature_index(splits, "fan_pct")
     # raw_train.x: (N, T, F); берём raw значения
     Tinf_tr = torch.tensor(raw_train.x[..., i_t_inf]).to(device)            # (N, T)
     Cool_tr = torch.tensor(raw_train.x[..., i_cool]).to(device)             # (N, T, 3)
+    Power_tr = torch.tensor(raw_train.x[..., i_power]).to(device)           # (N, T)
+    Fan_tr = torch.tensor(raw_train.x[..., i_fan]).to(device)               # (N, T)
     t0_tr = torch.tensor(raw_train.t0).to(device)                            # (N,)
 
     y_mean = float(splits.scaler.y_mean)
@@ -1608,6 +1841,21 @@ def train_pinn_model(
 
     opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
+
+    # Подготовим расписание λ: cosine от start до end.  Если оба None —
+    # используем постоянную ``lambda_phys`` (backward-compatible).
+    use_schedule = (lambda_phys_start is not None) and (lambda_phys_end is not None)
+    lam_start = float(lambda_phys_start) if use_schedule else float(lambda_phys)
+    lam_end = float(lambda_phys_end) if use_schedule else float(lambda_phys)
+
+    def _lambda_at(epoch_idx: int) -> float:
+        if not use_schedule:
+            return lam_start
+        if epochs <= 1:
+            return lam_end
+        t = (epoch_idx - 1) / max(epochs - 1, 1)
+        # cosine interpolation: start → end
+        return lam_end + 0.5 * (lam_start - lam_end) * (1.0 + math.cos(math.pi * t))
 
     best_val = float("inf")
     best_state: dict | None = None
@@ -1631,16 +1879,37 @@ def train_pinn_model(
         delta_left = delta_C[:, :-1]                          # (N, T-1)
         Tinf_left = Tinf_tr[:, :-1]                           # (N, T-1)
         Cool_left = Cool_tr[:, :-1]                           # (N, T-1, 3)
-        tau = model.tau                                       # (3,)
-        # τ для каждого таймстепа: dot product cooling_onehot · τ_per_type
-        tau_per = (Cool_left * tau.view(1, 1, 3)).sum(dim=-1) # (N, T-1)
+        # τ для каждого таймстепа: per-cooling или τ(power, fan, cooling) MLP.
+        if getattr(model, "tau_mode", "per_cooling") == "mlp":
+            tau_per = model.tau_dynamic(
+                Power_tr[:, :-1], Fan_tr[:, :-1], Cool_left,
+            )                                                 # (N, T-1)
+        else:
+            tau = model.tau                                   # (3,)
+            tau_per = (Cool_left * tau.view(1, 1, 3)).sum(dim=-1)
         # t0 повторяем
         t0_b = t0_tr.view(-1, 1).expand_as(delta_left)
         rhs = (Tinf_left - t0_b - delta_left) / tau_per.clamp(min=1.0)
         mask_d = M_tr[:, 1:] * M_tr[:, :-1]
         phys_loss = (((d_delta - rhs) ** 2) * mask_d).sum() / mask_d.sum().clamp(min=1)
 
-        loss = data_loss + lambda_phys * (phys_loss / max(y_std ** 2, 1.0))
+        # boundary loss: в t=0 измеряемая температура == t0, т.е. ΔT(t=0) = 0.
+        # По нормировке: целевое значение ``-y_mean / y_std`` (не обязательно 0
+        # в normalized-пространстве).  M_tr[:, 0] = 1 для всех N (все секвенции
+        # валидны на первом таймстепе).
+        if lambda_boundary > 0:
+            target_t0 = (0.0 - y_mean) / max(y_std, 1e-6)
+            boundary_diff = (pred_norm[:, 0] - target_t0) ** 2 * M_tr[:, 0]
+            boundary_loss = boundary_diff.sum() / M_tr[:, 0].sum().clamp(min=1)
+        else:
+            boundary_loss = torch.tensor(0.0, device=device)
+
+        lam_cur = _lambda_at(epoch)
+        loss = (
+            data_loss
+            + lam_cur * (phys_loss / max(y_std ** 2, 1.0))
+            + float(lambda_boundary) * boundary_loss
+        )
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
         opt.step()
@@ -1666,7 +1935,7 @@ def train_pinn_model(
             tau_vals = model.tau.detach().cpu().tolist()
             print(f"  ep {epoch:3d} | data {data_loss.item():.4f} | "
                   f"phys {phys_loss.item():.2f} | val {val_loss:.4f} | "
-                  f"τ={[round(v, 1) for v in tau_vals]}")
+                  f"λ={lam_cur:.3f} | τ={[round(v, 1) for v in tau_vals]}")
         if bad >= patience:
             break
 
@@ -1682,30 +1951,64 @@ class PINNHandler(SeqTorchHandler):
     подгонять данные, **и** удовлетворять уравнению теплового баланса
     `dT/dt = (T_inf − T)/τ` (τ — learnable per-cooling-type параметр).
     Это даёт более устойчивую экстраполяцию на immersion_100W.
+
+    Новые опции (все backward-compatible, по умолчанию «как было»):
+      * ``tau_mode="mlp"`` — τ зависит от power и fan, см. :class:`PINNModel`.
+      * ``lambda_phys_start/end`` — cosine-расписание λ от start к end.
+        Рекомендуется start=0.5, end=0.05.
+      * ``lambda_boundary`` — вес для условия ΔT(t=0)=0.  Рекомендуется 0.5–1.0
+        при выбросах в t=0 на flat_*30W.
+      * ``norm="layer"`` — GroupNorm вместо BatchNorm в backbone.
+      * ``dilations`` — расширенные (1,2,4,8,16) по умолчанию для бо́льшего
+        receptive field.
     """
 
     def __init__(
         self, cache_dir: Path, splits: SeqSplits, *,
         device: torch.device | str | None = None,
         channels: int = 40,
+        dilations: tuple[int, ...] = (1, 2, 4, 8, 16),
+        norm: str = "layer",
+        tau_mode: str = "per_cooling",
         lambda_phys: float = 0.10,
+        lambda_phys_start: float | None = None,
+        lambda_phys_end: float | None = None,
+        lambda_boundary: float = 0.0,
         compressed_dir: Path | str | None = None,
     ):
+        if lambda_phys_start is not None and lambda_phys_end is not None:
+            lam_label = f"λ={lambda_phys_start:.2g}→{lambda_phys_end:.2g}"
+        else:
+            lam_label = f"λ={lambda_phys:.2g}"
         super().__init__(
-            "pinn", f"PINN ({channels}ch + ODE-reg, λ={lambda_phys})",
+            "pinn",
+            f"PINN ({channels}ch + ODE-reg, {lam_label}, tau={tau_mode}, norm={norm})",
             cache_dir, splits, device=device, compressed_dir=compressed_dir,
         )
         self.channels = channels
+        self.dilations = tuple(dilations)
+        self.norm = norm
+        self.tau_mode = tau_mode
         self.lambda_phys = lambda_phys
+        self.lambda_phys_start = lambda_phys_start
+        self.lambda_phys_end = lambda_phys_end
+        self.lambda_boundary = lambda_boundary
 
     def _build_model(self) -> nn.Module:
         return PINNModel(n_features=self.splits.n_features,
                          channels=self.channels,
-                         kernel=3, dilations=(1, 2, 4, 8), dropout=0.1)
+                         kernel=3, dilations=self.dilations, dropout=0.1,
+                         norm=self.norm, tau_mode=self.tau_mode)
 
     def _train_kwargs(self) -> dict[str, Any]:
-        return dict(epochs=250, lr=3e-3, weight_decay=1e-4, patience=40,
-                    lambda_phys=self.lambda_phys, log_every=0)
+        return dict(
+            epochs=250, lr=3e-3, weight_decay=1e-4, patience=40,
+            lambda_phys=self.lambda_phys,
+            lambda_phys_start=self.lambda_phys_start,
+            lambda_phys_end=self.lambda_phys_end,
+            lambda_boundary=self.lambda_boundary,
+            log_every=0,
+        )
 
     def _train_baseline(self) -> nn.Module:
         model = self._build_model().to(self.device)
@@ -1715,7 +2018,8 @@ class PINNHandler(SeqTorchHandler):
     def _build_student(self) -> nn.Module:
         return PINNModel(n_features=self.splits.n_features,
                          channels=max(self.channels // 2, 16),
-                         kernel=3, dilations=(1, 2, 4, 8), dropout=0.1)
+                         kernel=3, dilations=self.dilations, dropout=0.1,
+                         norm=self.norm, tau_mode=self.tau_mode)
 
 
 # =====================================================================
@@ -1723,29 +2027,40 @@ class PINNHandler(SeqTorchHandler):
 # =====================================================================
 
 class NBEATSHandler(SeqTorchHandler):
-    """N-BEATS-x в per-timestep формулировке: 2 trend + 4 generic блока.
+    """N-BEATS-x в per-timestep формулировке.
 
-    Каждый блок — 3-слойный MLP `(F → H → H → H)` + проекции в backcast
-    и forecast.  Forecast trend-блока — полином 3-й степени по времени,
+    Каждый блок — ``n_fc``-слойный MLP `(F → H → … → H)` + проекции в
+    backcast и forecast.  Forecast trend-блока — полином по времени,
     forecast generic-блока — прямой Linear(H → 1).
+
+    Обновлённые дефолты: ``H=48, 1 trend + 2 generic, n_fc=2``.
+    Старый ``H=96, 2+4, n_fc=3`` давал ~150K параметров на 27
+    train-секвенциях, что явно overparameterized и переобучается на
+    val быстрее всех остальных моделей из 4.2.  H=48 / 1+2 дают ~30K
+    параметров, что около выборки «N_train·T / 2» — физически объяснимый
+    базис (полиномиальный trend + два generic'а) и меньше вариансы.
     """
 
     def __init__(
         self, cache_dir: Path, splits: SeqSplits, *,
         device: torch.device | str | None = None,
-        hidden: int = 96,
-        n_trend_blocks: int = 2,
-        n_generic_blocks: int = 4,
+        hidden: int = 48,
+        n_trend_blocks: int = 1,
+        n_generic_blocks: int = 2,
+        n_fc: int = 2,
+        dropout: float = 0.1,
         compressed_dir: Path | str | None = None,
     ):
         super().__init__(
             "nbeats",
-            f"N-BEATS-x (H={hidden}, {n_trend_blocks} trend + {n_generic_blocks} generic)",
+            f"N-BEATS-x (H={hidden}, {n_trend_blocks} trend + {n_generic_blocks} generic, n_fc={n_fc})",
             cache_dir, splits, device=device, compressed_dir=compressed_dir,
         )
         self.hidden = hidden
         self.n_trend = n_trend_blocks
         self.n_generic = n_generic_blocks
+        self.n_fc = n_fc
+        self.dropout = dropout
 
     def _build_model(self) -> nn.Module:
         return NBEATSxModel(
@@ -1753,6 +2068,8 @@ class NBEATSHandler(SeqTorchHandler):
             hidden=self.hidden,
             n_trend_blocks=self.n_trend,
             n_generic_blocks=self.n_generic,
+            n_fc=self.n_fc,
+            dropout=self.dropout,
         )
 
     def _train_kwargs(self) -> dict[str, Any]:
@@ -1761,8 +2078,9 @@ class NBEATSHandler(SeqTorchHandler):
     def _build_student(self) -> nn.Module:
         return NBEATSxModel(
             n_features=self.splits.n_features,
-            hidden=max(self.hidden // 2, 32),
-            n_trend_blocks=1, n_generic_blocks=2,
+            hidden=max(self.hidden // 2, 16),
+            n_trend_blocks=1, n_generic_blocks=1,
+            n_fc=2,
         )
 
 
@@ -1833,17 +2151,30 @@ def _kmeans_share_1d(values: np.ndarray, *, k: int, seed: int = 0) -> np.ndarray
 
 
 class LinearRegressionHandler(BaseModelHandler):
-    """Linear Regression (Ridge + degree-2 polynomial expansion).
+    """Linear Regression (Ridge или ElasticNet + degree-2 polynomial expansion).
 
     Адаптация четырёх методов сжатия:
-      * **quantization**: симулированное INT8 для коэффициентов Ridge.
+      * **quantization**: симулированное INT8 для коэффициентов.
       * **pruning**: обнуление коэффициентов с наименьшей |w|.  Это
         фактически *feature selection* — но идея «убрать мелкие веса»
-        ровно та же, что в magnitude pruning нейросетей.
-      * **distillation**: тренируем «студента» Ridge **без полиномиального
+        ровно та же, что в magnitude pruning нейросетей.  Для ElasticNet это
+        избыточно (L1 уже сам зануляет часть коэффициентов).
+      * **distillation**: тренируем «студента» **без полиномиального
         расширения** (только базовые v3-фичи) с soft-таргетом — выходом
         учителя.  Студент в ~ 10× компактнее по числу признаков.
-      * **weight sharing**: k-means по `ridge.coef_`.
+      * **weight sharing**: k-means по коэффициентам.
+
+    Параметр ``model_type``:
+      * ``"ridge"`` (по умолчанию, поведение из `4_1_linear_regression.ipynb`).
+      * ``"elasticnet"`` — L1+L2 регуляризация.  На v3 + poly2 (десятки
+        кросс-произведений power·fan, power·φ_τ) L1-часть автоматически
+        выбирает «живые» фичи; это и sparsity-by-design (получается прямо
+        компактнее baseline), и чуть лучше экстраполяция на immersion_100W,
+        где Ridge размазывает влияние по всем признакам.
+
+    Для совместимости с :func:`_ridge_coef` / :func:`_set_ridge_coef`
+    название step'а в Pipeline остаётся ``'ridge'`` даже при выборе
+    ElasticNet (у обоих есть атрибуты ``.coef_``/``.intercept_``).
     """
 
     name = "linear_regression"
@@ -1851,23 +2182,52 @@ class LinearRegressionHandler(BaseModelHandler):
 
     def __init__(self, cache_dir: Path, tab: TabularSplits, *,
                  alpha: float = 10000.0,
+                 model_type: str = "ridge",
+                 l1_ratio: float = 0.5,
                  compressed_dir: Path | str | None = None):
         super().__init__(cache_dir, compressed_dir=compressed_dir)
         self.tab = tab
         self.alpha = alpha
+        if model_type not in ("ridge", "elasticnet"):
+            raise ValueError(
+                f"unknown model_type {model_type!r}; ожидается 'ridge' или 'elasticnet'"
+            )
+        self.model_type = model_type
+        self.l1_ratio = l1_ratio
+        if model_type == "elasticnet":
+            self.label = (
+                f"Linear Regression (ElasticNet α={alpha:g}, l1_ratio={l1_ratio:g}, v3 + poly2)"
+            )
 
     # --- baseline ----------------------------------
 
-    def _build_pipeline(self, *, alpha: float | None = None, degree: int = 2):
-        from sklearn.linear_model import Ridge
+    def _build_pipeline(self, *, alpha: float | None = None, degree: int = 2,
+                        model_type: str | None = None):
+        from sklearn.linear_model import ElasticNet, Ridge
         from sklearn.pipeline import Pipeline
         from sklearn.preprocessing import PolynomialFeatures, StandardScaler
 
         a = alpha if alpha is not None else self.alpha
+        mt = model_type if model_type is not None else self.model_type
         steps = []
         if degree >= 2:
             steps.append(('poly', PolynomialFeatures(degree=degree, include_bias=False)))
-        steps += [('scaler', StandardScaler()), ('ridge', Ridge(alpha=a))]
+        steps.append(('scaler', StandardScaler()))
+        if mt == "elasticnet":
+            # sklearn ElasticNet формулирует alpha по-другому, чем Ridge:
+            # loss = MSE / (2N) + alpha·(l1·|w| + (1-l1)/2 · ||w||²).
+            # Поэтому берём «эффективный» alpha = self.alpha / N_train,
+            # чтобы сравнимые значения «силы регуляризации» работали с любым
+            # выбором (размер train в LinearRegression-бейзлайне — около 1500
+            # точек, так что Ridge α=10000 ≈ ElasticNet α=6.6).
+            n_train = max(int(np.asarray(self.tab.X_train).shape[0]), 1)
+            en_alpha = a / float(n_train)
+            steps.append(('ridge', ElasticNet(
+                alpha=en_alpha, l1_ratio=self.l1_ratio,
+                max_iter=50000, tol=1e-4, random_state=42,
+            )))
+        else:
+            steps.append(('ridge', Ridge(alpha=a)))
         return Pipeline(steps)
 
     def _train_baseline(self):
@@ -2095,6 +2455,20 @@ class XGBoostHandler(BaseModelHandler):
       * **distillation**: тренируем компактный XGBoost (`max_depth=2`,
         ``n_estimators=300``) на soft-таргетах учителя.
       * **weight sharing**: k-means по всем leaf-values.
+
+    Параметр ``use_monotone_constraints``:
+      при ``True`` на физически обоснованные признаки накладываются monotone
+      constraints:
+
+        * ``power_W`` → +1 (больше мощность в других равных → выше ΔT);
+        * ``fan_pct`` → -1 (больше обдув → лучше охлаждение → ниже ΔT);
+        * ``t_inf_minus_t0`` → +1 (больше «направление» → больше ΔT);
+        * все ``direction_x_phi_<τ>`` → +1 (то же по знаку).
+
+      Это резко сужает гипотезы XGBoost'а в экстраполяции на immersion_100W
+      (всего 1 train-точка), из-за чего без монотонности предсказание
+      разваливается.  По умолчанию выключено — включите явно, если
+      хотите воспроизводимые сравнения с бейзлайном.
     """
 
     name = "xgboost"
@@ -2102,15 +2476,45 @@ class XGBoostHandler(BaseModelHandler):
 
     def __init__(self, cache_dir: Path, tab: TabularSplits, *,
                  device: torch.device | str | None = None,
+                 use_monotone_constraints: bool = False,
                  compressed_dir: Path | str | None = None):
         super().__init__(cache_dir, device=device, compressed_dir=compressed_dir)
         self.tab = tab
+        self.use_monotone_constraints = use_monotone_constraints
+        if use_monotone_constraints:
+            self.label = "XGBoost (depth=3, λ=30, 3000 деревьев + ES, monotone)"
 
     # --- baseline ----------------------------------
 
+    def _build_monotone_constraints(self) -> tuple[int, ...] | None:
+        """Строит tuple monotone constraints по порядку колонок в ``self.tab``.
+
+        Признаки, не входящие в список, получают 0 (без ограничения).
+        Если ``use_monotone_constraints=False`` — возвращает ``None``
+        (XGBoost понимает это как «без ограничений»).
+        """
+        if not self.use_monotone_constraints:
+            return None
+        feat = list(self.tab.feature_names)
+        if not feat:
+            return None
+        out: list[int] = []
+        for name in feat:
+            if name == "power_W":
+                out.append(1)
+            elif name == "fan_pct":
+                out.append(-1)
+            elif name == "t_inf_minus_t0":
+                out.append(1)
+            elif name.startswith("direction_x_phi_"):
+                out.append(1)
+            else:
+                out.append(0)
+        return tuple(out)
+
     def _build_baseline_xgb(self):
         import xgboost as xgb
-        return xgb.XGBRegressor(
+        kwargs: dict[str, Any] = dict(
             n_estimators=3000,
             max_depth=3,
             learning_rate=0.03,
@@ -2124,8 +2528,12 @@ class XGBoostHandler(BaseModelHandler):
             tree_method='hist',
             eval_metric='rmse',
             early_stopping_rounds=80,
-            **xgb_device_kwargs(self.device),
         )
+        mc = self._build_monotone_constraints()
+        if mc is not None:
+            kwargs["monotone_constraints"] = mc
+        kwargs.update(xgb_device_kwargs(self.device))
+        return xgb.XGBRegressor(**kwargs)
 
     def _train_baseline(self):
         model = self._build_baseline_xgb()

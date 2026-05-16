@@ -64,17 +64,42 @@ class CausalConv1d(nn.Module):
         return self.conv(nn.functional.pad(x, (self.pad, 0)))
 
 
-class TCNBlock(nn.Module):
-    """Residual TCN блок (две каузальные свёртки + BN + ReLU + Dropout)."""
+def _build_norm(channels: int, norm: str) -> nn.Module:
+    """Слой нормализации для Conv1d-feature-карт ``(B, C, T)``.
 
-    def __init__(self, channels: int, kernel: int, dilation: int, dropout: float):
+    * ``"batch"`` — `nn.BatchNorm1d` (как в оригинальной модели 4.2).
+    * ``"layer"`` — `nn.GroupNorm(num_groups=1, channels)`, что для
+      Conv1d эквивалентно LayerNorm по каналам и времени *для каждого
+      сэмпла*.  На нашей задаче train-батч = 27 секвенций (одна
+      эпоха = один батч), поэтому статистики BatchNorm считаются по
+      *всем* train-точкам сразу и при инференсе на val/test модель
+      получает плохо откалиброванные running stats.  GroupNorm/LayerNorm
+      этого недостатка лишены — нормализация считается per-sample.
+    """
+
+    if norm == "batch":
+        return nn.BatchNorm1d(channels)
+    if norm == "layer":
+        return nn.GroupNorm(num_groups=1, num_channels=channels)
+    raise ValueError(f"unknown norm {norm!r}; ожидается 'batch' или 'layer'")
+
+
+class TCNBlock(nn.Module):
+    """Residual TCN блок (две каузальные свёртки + norm + ReLU + Dropout).
+
+    ``norm``: ``"batch"`` (оригинал) или ``"layer"`` (стабильнее на
+    нашем «один train-батч на эпоху» режиме).
+    """
+
+    def __init__(self, channels: int, kernel: int, dilation: int,
+                 dropout: float, norm: str = "batch"):
         super().__init__()
         self.conv1 = CausalConv1d(channels, channels, kernel, dilation)
         self.conv2 = CausalConv1d(channels, channels, kernel, dilation)
         self.act = nn.ReLU()
         self.drop = nn.Dropout(dropout)
-        self.norm1 = nn.BatchNorm1d(channels)
-        self.norm2 = nn.BatchNorm1d(channels)
+        self.norm1 = _build_norm(channels, norm)
+        self.norm2 = _build_norm(channels, norm)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = self.drop(self.act(self.norm1(self.conv1(x))))
@@ -85,9 +110,10 @@ class TCNBlock(nn.Module):
 class CompactTCN(nn.Module):
     """Та же архитектура, что в `notebooks/4_2_cnn.ipynb`.
 
-    Параметры по умолчанию повторяют CNN/TCN из раздела 4.2, дополнительно
-    позволяют создать «маленького ученика» (student) с меньшим числом
-    каналов / блоков для distillation.
+    Параметры по умолчанию повторяют CNN/TCN из раздела 4.2; через
+    ``norm`` и ``dilations`` можно подключить более устойчивые варианты
+    (GroupNorm/LayerNorm + расширенные dilations 1·2·4·8·16, см.
+    `build_baseline_tcn` и `CNNHandler`).
     """
 
     def __init__(
@@ -97,6 +123,7 @@ class CompactTCN(nn.Module):
         kernel: int = 3,
         dilations: tuple[int, ...] = (1, 2, 4, 8),
         dropout: float = 0.1,
+        norm: str = "batch",
     ) -> None:
         super().__init__()
         self.n_features = n_features
@@ -104,10 +131,11 @@ class CompactTCN(nn.Module):
         self.dilations = tuple(dilations)
         self.kernel = kernel
         self.dropout = dropout
+        self.norm = norm
 
         self.input_proj = nn.Conv1d(n_features, channels, kernel_size=1)
         self.blocks = nn.ModuleList(
-            [TCNBlock(channels, kernel, d, dropout) for d in dilations]
+            [TCNBlock(channels, kernel, d, dropout, norm=norm) for d in dilations]
         )
         self.head = nn.Conv1d(channels, 1, kernel_size=1)
 
@@ -125,7 +153,7 @@ def build_baseline_tcn(n_features: int) -> CompactTCN:
     """Базовая конфигурация (та же, что в `4_2_cnn.ipynb`)."""
 
     return CompactTCN(n_features=n_features, channels=32, kernel=3,
-                      dilations=(1, 2, 4, 8), dropout=0.1)
+                      dilations=(1, 2, 4, 8), dropout=0.1, norm="batch")
 
 
 # --- архитектура по умолчанию ------------------------------------------
@@ -410,6 +438,7 @@ def train_compact_tcn(
     channels: int = 32,
     dilations: tuple[int, ...] = (1, 2, 4, 8),
     dropout: float = 0.1,
+    norm: str = "batch",
     device: torch.device | str | None = None,
 ) -> tuple[CompactTCN, dict[str, list[float]]]:
     """Обучает CompactTCN на ``splits`` с теми же гиперпараметрами,
@@ -440,6 +469,7 @@ def train_compact_tcn(
         kernel=3,
         dilations=tuple(dilations),
         dropout=dropout,
+        norm=norm,
     ).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=lr, weight_decay=weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs)
