@@ -40,7 +40,9 @@ TinyML_3/
 │   ├── 5_2_pruning.ipynb                              # 5.2 magnitude pruning + fine-tune
 │   ├── 5_3_distillation.ipynb                         # 5.3 knowledge distillation
 │   ├── 5_4_weight_sharing.ipynb                       # 5.4 weight sharing (k-means)
-│   └── 5_5_compression_comparison.ipynb               # 5.5 сводное сравнение методов сжатия
+│   ├── 5_5_compression_comparison.ipynb               # 5.5 сводное сравнение методов сжатия
+│   ├── 5_6_low_rank.ipynb                             # 5.6 low-rank SVD factorization
+│   └── 5_7_combined_compression.ipynb                 # 5.7 каскад методов сжатия (оптимальный план)
 ├── outputs/
 │   ├── linear_regression/{val,test}/                  # графики по каждому эксперименту
 │   ├── xgboost/{val,test}/
