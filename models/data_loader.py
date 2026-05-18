@@ -238,7 +238,7 @@ DEFAULT_TEST_EXPERIMENTS: tuple[str, ...] = (
     # flat: разные режимы вентилятора и мощности
     "flat_30W_No_Fan",
     "flat_50W_Fan_50",
-    "flat_80W_Fan_100",
+    "flat_70W_Fan_100",
     # microchannels: один полноценный переходный процесс средней мощности
     "mc_60W_MC_F100",
     # immersion: одна из двух полных записей
@@ -260,7 +260,7 @@ HARD_EXTRAPOLATION_TEST_EXPERIMENTS: tuple[str, ...] = (
 DEFAULT_VAL_EXPERIMENTS: tuple[str, ...] = (
     # flat: режимы «промежуточные» по мощности
     "flat_20W_Fan_50",
-    "flat_70W_Fan_100",
+    "flat_80W_Fan_100",
     # microchannels
     "mc_30W_MC_F100",
     "mc_80W_MC_F100",

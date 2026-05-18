@@ -1,29 +1,29 @@
 model,split,experiment,rmse,mae,r2,nrmse,delta_t,low_variance
 CNN/TCN,val,flat_20W_Fan_50,0.84,0.694,0.982,0.036,23.44,False
-GRU,val,flat_20W_Fan_50,2.252,2.054,0.872,0.096,23.44,False
+GRU,val,flat_20W_Fan_50,2.258,2.045,0.871,0.096,23.44,False
 Linear Regression,val,flat_20W_Fan_50,1.587,1.514,0.936,0.068,23.44,False
-N-BEATS,val,flat_20W_Fan_50,1.815,1.737,0.917,0.077,23.44,False
-PINN,val,flat_20W_Fan_50,1.235,0.635,0.961,0.053,23.44,False
-Transformer,val,flat_20W_Fan_50,2.707,2.092,0.814,0.115,23.44,False
-XGBoost,val,flat_20W_Fan_50,6.113,5.65,0.051,0.261,23.44,False
-CNN/TCN,val,flat_70W_Fan_100,2.882,2.45,-2.188,0.359,8.04,True
-GRU,val,flat_70W_Fan_100,1.721,1.644,-0.137,0.214,8.04,True
-Linear Regression,val,flat_70W_Fan_100,2.843,2.764,-2.117,0.354,8.04,True
-N-BEATS,val,flat_70W_Fan_100,3.819,3.635,-4.596,0.475,8.04,True
-PINN,val,flat_70W_Fan_100,2.511,2.421,-1.419,0.312,8.04,True
-Transformer,val,flat_70W_Fan_100,3.484,3.202,-3.658,0.433,8.04,True
-XGBoost,val,flat_70W_Fan_100,3.435,3.356,-3.55,0.427,8.04,True
+N-BEATS,val,flat_20W_Fan_50,1.755,1.682,0.922,0.075,23.44,False
+PINN,val,flat_20W_Fan_50,0.446,0.336,0.995,0.019,23.44,False
+Transformer,val,flat_20W_Fan_50,2.715,2.101,0.813,0.116,23.44,False
+XGBoost,val,flat_20W_Fan_50,6.108,5.647,0.053,0.261,23.44,False
+CNN/TCN,val,flat_80W_Fan_100,1.798,1.556,-0.261,0.226,7.95,True
+GRU,val,flat_80W_Fan_100,2.922,2.637,-2.328,0.368,7.95,True
+Linear Regression,val,flat_80W_Fan_100,2.903,2.379,-2.289,0.361,8.03,True
+N-BEATS,val,flat_80W_Fan_100,3.83,3.658,-4.72,0.482,7.95,True
+PINN,val,flat_80W_Fan_100,2.695,2.114,-1.833,0.339,7.95,True
+Transformer,val,flat_80W_Fan_100,4.323,3.996,-6.287,0.544,7.95,True
+XGBoost,val,flat_80W_Fan_100,3.69,3.151,-4.316,0.459,8.03,True
 CNN/TCN,val,mc_30W_MC_F100,1.277,1.172,0.643,0.125,10.22,False
-GRU,val,mc_30W_MC_F100,0.91,0.757,0.818,0.089,10.22,False
+GRU,val,mc_30W_MC_F100,0.954,0.801,0.801,0.093,10.22,False
 Linear Regression,val,mc_30W_MC_F100,0.433,0.35,0.959,0.042,10.27,False
-N-BEATS,val,mc_30W_MC_F100,0.392,0.321,0.966,0.038,10.22,False
-PINN,val,mc_30W_MC_F100,0.843,0.725,0.844,0.082,10.22,False
-Transformer,val,mc_30W_MC_F100,0.893,0.722,0.825,0.087,10.22,False
-XGBoost,val,mc_30W_MC_F100,0.635,0.518,0.911,0.062,10.27,False
+N-BEATS,val,mc_30W_MC_F100,0.395,0.325,0.966,0.039,10.22,False
+PINN,val,mc_30W_MC_F100,0.38,0.297,0.968,0.037,10.22,False
+Transformer,val,mc_30W_MC_F100,0.883,0.714,0.829,0.086,10.22,False
+XGBoost,val,mc_30W_MC_F100,0.645,0.528,0.908,0.063,10.27,False
 CNN/TCN,val,mc_80W_MC_F100,0.974,0.625,0.748,0.137,7.09,True
-GRU,val,mc_80W_MC_F100,0.599,0.425,0.905,0.085,7.09,True
+GRU,val,mc_80W_MC_F100,0.598,0.416,0.905,0.084,7.09,True
 Linear Regression,val,mc_80W_MC_F100,0.817,0.629,0.822,0.114,7.18,True
-N-BEATS,val,mc_80W_MC_F100,0.716,0.527,0.864,0.101,7.09,True
-PINN,val,mc_80W_MC_F100,2.0,1.905,-0.064,0.282,7.09,True
-Transformer,val,mc_80W_MC_F100,2.172,1.947,-0.255,0.306,7.09,True
-XGBoost,val,mc_80W_MC_F100,1.022,0.932,0.722,0.142,7.18,True
+N-BEATS,val,mc_80W_MC_F100,0.716,0.524,0.864,0.101,7.09,True
+PINN,val,mc_80W_MC_F100,0.82,0.685,0.821,0.116,7.09,True
+Transformer,val,mc_80W_MC_F100,2.185,1.964,-0.27,0.308,7.09,True
+XGBoost,val,mc_80W_MC_F100,1.015,0.925,0.726,0.141,7.18,True
